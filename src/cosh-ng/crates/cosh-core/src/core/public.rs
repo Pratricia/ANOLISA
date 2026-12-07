@@ -41,21 +41,25 @@ impl PublicTerminalReason {
 
 pub(crate) struct PublicHeadlessRuntime {
     pub(super) tool_calls: u32,
+    pub(super) max_tool_calls: u32,
     pub(super) terminal: Option<PublicTerminalReason>,
     pub(super) cleanup_failure: Arc<AtomicBool>,
     pub(super) mcp_enabled: bool,
+    pub(super) retain_command_output: bool,
     pub(super) progress: Option<Progress>,
     skill_context: String,
     policies: Vec<LoadedPolicy>,
 }
 
 impl PublicHeadlessRuntime {
-    pub(crate) fn new(policies: Vec<LoadedPolicy>) -> Self {
+    pub(crate) fn new(policies: Vec<LoadedPolicy>, max_tool_calls: Option<u32>) -> Self {
         Self {
             tool_calls: 0,
+            max_tool_calls: max_tool_calls.unwrap_or(30),
             terminal: None,
             cleanup_failure: Arc::new(AtomicBool::new(false)),
             mcp_enabled: false,
+            retain_command_output: false,
             progress: None,
             skill_context: String::new(),
             policies,
@@ -72,6 +76,10 @@ impl PublicHeadlessRuntime {
 
     pub(crate) fn enable_mcp(&mut self) {
         self.mcp_enabled = true;
+    }
+
+    pub(crate) fn enable_command_output_retention(&mut self) {
+        self.retain_command_output = true;
     }
 
     pub(crate) fn with_progress(mut self, progress: Progress) -> Self {
@@ -97,6 +105,13 @@ impl PublicHeadlessRuntime {
             .iter()
             .map(|decision| decision.outcome)
             .fold(Outcome::Allow, narrow_outcome)
+    }
+
+    pub(crate) fn allows_task_result_read(&self) -> bool {
+        Self::outcome(&self.decisions(
+            crate::compaction::READ_TOOL_RESULT,
+            &serde_json::Value::Null,
+        )) == Outcome::Allow
     }
 
     pub(super) fn decisions(&self, tool_name: &str, params: &serde_json::Value) -> Vec<Decision> {
@@ -134,6 +149,35 @@ impl PublicHeadlessRuntime {
 }
 
 impl CoshCore {
+    pub(super) async fn retain_mcp_result(
+        &mut self,
+        result: crate::tool::ToolResult,
+    ) -> crate::tool::ToolResult {
+        use std::fmt::Write as _;
+
+        let crate::tool::ToolResult { output, is_error } = result;
+        let sanitized =
+            tokio::task::spawn_blocking(move || crate::redaction::redact_log_stream(&output)).await;
+        let Ok(text) = sanitized else {
+            return crate::tool::ToolResult::error(
+                "MCP output could not be sanitized for preview and retention",
+            );
+        };
+        let bytes = text.len();
+        let (mut output, _) = self.truncator.truncate(&text);
+        match self.compaction.retain_filtered_task_result(text).await {
+            Ok(id) => {
+                let _ = write!(output, "\n[Retained MCP output: {bytes} readable bytes. Use read_tool_result with result_id: {id} and tail=true for the end.]");
+                self.compaction
+                    .record_retained_tool_result(self.messages.len(), id);
+            }
+            Err(reason) => {
+                let _ = write!(output, "\n[MCP output not retained: {reason}]");
+            }
+        }
+        crate::tool::ToolResult { output, is_error }
+    }
+
     pub(crate) fn public_progress_writable(&self) -> bool {
         self.public
             .as_ref()
@@ -186,12 +230,16 @@ impl CoshCore {
         let Some(progress) = &mut public.progress else {
             return Ok(());
         };
-        let Some(tool) = self.tools.get(name) else {
-            return Ok(());
+        let (name, mcp_server) = match self.tools.get(name) {
+            Some(tool) => (tool.name(), tool.mcp_server_name()),
+            None if name == crate::compaction::READ_TOOL_RESULT
+                && self.compaction.task_results_enabled() =>
+            {
+                (name, None)
+            }
+            None => return Ok(()),
         };
         let call_id = public.tool_calls;
-        let name = tool.name();
-        let mcp_server = tool.mcp_server_name();
         let event = match is_error {
             Some(is_error) => PublicEvent::ToolFinished {
                 call_id,
@@ -220,6 +268,11 @@ impl CoshCore {
 }
 
 fn public_policy_action(tool_name: &str, params: &serde_json::Value) -> Action {
+    let params = if tool_name == crate::compaction::READ_TOOL_RESULT {
+        &serde_json::Value::Null
+    } else {
+        params
+    };
     let target_key = if tool_name == "run_command" {
         "program"
     } else {
@@ -288,6 +341,21 @@ mod tests {
             PublicTerminalReason::from_shared_code("cleanup_failed"),
             PublicTerminalReason::CleanupFailed
         );
+    }
+
+    #[test]
+    fn deny_by_default_policy_disables_task_result_references() {
+        let policy = LoadedPolicy {
+            policy: cosh_types::audit::Policy {
+                version: "1".to_owned(),
+                default: Outcome::Deny,
+                rules: Vec::new(),
+            },
+            source: PolicySource::UserFile("audit.toml".into()),
+            policy_version: "fixture".to_owned(),
+        };
+        assert!(!PublicHeadlessRuntime::new(vec![policy], None).allows_task_result_read());
+        assert!(PublicHeadlessRuntime::new(Vec::new(), None).allows_task_result_read());
     }
 
     #[test]

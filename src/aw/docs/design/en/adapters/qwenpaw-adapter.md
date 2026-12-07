@@ -26,10 +26,22 @@ ownership records. Arguments are compared exactly at the native execution
 boundary, including integers above `2**53`, before the shared wire normalization.
 Admission uses the native Toolkit parser and tool schema, including native empty
 input and repair semantics. The Toolkit parser corroborates the effective mapping
-again immediately before the admitted dispatch; a later rewrite fences the owner.
-The dispatch guard is consumed before the tool body, allowing nested Toolkit
-calls to use their own arguments.
-Changed inputs, stale native callback identities and retired scopes fail closed.
+again immediately before dispatch. If the invocation identity is intact and the
+arguments differ before execution, AW skips the tool and returns an error for that
+call. Foreground clients receive the reviewed error text once as a final chunk,
+and the model receives the tool response so it can continue the same turn.
+An identity change or an argument change detected after execution fails the owning
+Agent. Stale callbacks and retired scopes cannot dispatch. Nested Toolkit calls
+use their own arguments after the outer dispatch guard is consumed.
+
+When no configured pre-tool step selects a public native call, application
+middleware may prepare an execution copy for an after-tool policy. AW binds
+the prepared arguments immediately before dispatch and uses them for the
+result check. The Coordinator retains its original request. A selected
+precondition, MCP binding or private execution still pins the admitted input.
+If input exceeds the registration limit, AW denies a required input check
+locally. An ordinary post-only call can run, with its result withheld if a
+selected output check cannot be performed.
 
 A request scope stays alive while any tool is offloaded. Completion retires the
 invocation after the native stream, native Hooks and Coordinator cleanup finish.
@@ -63,19 +75,28 @@ failed acknowledgements fence the worker. Local credentials are released after
 confirmed native drain even if the service acknowledgement fails; unfinished native
 work retains its lease and blocks new worker admissions.
 Public `reply_stream.aclose()` and `agent.close()` join interrupted foreground work
-before releasing its scope. Normal request closure preserves offloaded work until
+before releasing its scope. Cancellation of the waiter propagates to the current
+request after successful cleanup. A fresh Agent in the same worker remains
+admissible. Failed cleanup or an expired cleanup deadline stops worker admission.
+Normal request closure preserves offloaded work until
 its original callbacks complete. Offload and completion callback exceptions are
 sanitized before native logging and mark the owning request as failed.
 
-`on_error: report` reports AW callback transport, size and Provider failures and
-preserves the original result. Structured Provider and boolean Hook after steps
-may use `on_error: withhold_result`: the prepared ordinary resident adapter declares
-that failure action to shared admission, the Host records it on failure, and the
-native boundary rejects final delivery and subsequent dispatch. `tool.after block`
-is invalid; reloadable and native-command steps cannot request withholding.
+For an audited Provider failure under `on_error: report`, an SDK observer
+records the failure and processing continues. A failed result replacement
+discards the unchecked response and delivers a fixed tool error to the model
+and foreground stream. The next tool can run in the same reply. During lazy
+SDK attachment, a timeout before task admission returns a tool error without
+dispatch. Cancellation, uncertain ownership and cleanup failures keep their
+existing isolation boundaries.
+
+Explicit `withhold_result` still enforces strict delivery. A failed strict
+check can stop subsequent dispatch. Reloadable and native-command steps
+cannot request this action. `tool.after block` is invalid.
 Event and step selectors jointly determine which tools withhold streaming chunks.
-Every configured callback still reaches the Host so skipped steps advance ordered
-execution. Transport failure before the Host confirms a skip retains the admitted
+For registered calls, every configured callback reaches the Host so skipped
+steps advance ordered execution. If a matching strict check cannot be registered
+because the input is too large, AW stops dispatch before execution. Transport failure before the Host confirms a skip retains the admitted
 failure action, including withholding; local stream selection does not waive it.
 Supported text replacements retain the response envelope, state and structured fields.
 
@@ -129,6 +150,20 @@ remain outside this adapter's admission contract.
 Before downgrading AW, detach caller-owned App attachments with the version that
 created them. For an AW-owned launch, stop the App and let AW remove its temporary
 plugin before switching binaries.
+
+Use `--reloadable` only when downstream acting middleware preserves the tool name and call ID.
+AW selects protection at middleware entry. Redirecting an alias to another tool later can expose
+its chunks and final result. Resolve aliases before AW, or use resident mode for dispatch identity checks.
+
+For `--reloadable`, the tool-start receipt carries the active replacement selectors.
+The tool claim pins that revision. Only matching tools hold intermediate, error
+and interrupted chunks until native cleanup. The bridge publishes one reviewed
+chunk and the final response. A completed check may explicitly preserve the
+original text. A failed or unconfirmed check, including a stream without a final
+response, produces a fixed tool error. Observer-only and unrelated calls keep
+native streaming. This covers output delivered through the acting middleware.
+Upgrade the Service, CLI and plugin together and restart the App before enabling
+replacement. Older plugins can publish chunks before the callback runs.
 
 `--reloadable` retains the previous whole-request/tool busy tracking and policy
 update behavior. Its binding cannot open resident child scopes; attempting to

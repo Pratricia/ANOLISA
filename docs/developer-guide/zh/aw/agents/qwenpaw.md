@@ -28,8 +28,10 @@ Tokenless 重试参数。脱敏函数必须幂等，以支持多个交付及 Hoo
 After Hook 接收脱敏后的终结 `ToolResponse`，包括 AW 拒绝结果。应用凭据扩展提供
 每次 Agent reply 一个私有执行租约，由该 reply 的工具共享，并负责清理；见
 [私有执行租约](../../../../../src/aw/docs/design/zh/adapters/private-execution.md)。
-授权所依据的工具参数保持原样。`on_error: report` 保持配置的
-回调故障报告策略，工具前 `block` 拒绝执行。结构化 Provider 和布尔 Hook 的工具后
+授权所依据的工具参数保持原样。普通工具仅命中后置策略时，原生中间件可在派发前
+暂存文件，AW 在派发时固定执行副本的参数。命中的结果替换 Provider 在
+`on_error: report` 下失败且 AW 能确认回调已完成时，工具返回固定错误，原文不会交付，
+Agent 可继续调用其他工具。工具前 `block` 拒绝执行。结构化 Provider 和布尔 Hook 的工具后
 `withhold_result` 阻止未核验结果交付及后续派发，仅普通 resident 启动准入该动作。
 严格 After 路径暂扣匹配工具的流式 chunk；任务私有执行也会暂扣中间 chunk，直到终态脱敏。
 前台工具在检查及清理完成后，将审核后的最终正文作为一次 chunk 交给原生 Agent，
@@ -43,8 +45,15 @@ After Hook 接收脱敏后的终结 `ToolResponse`，包括 AW 拒绝结果。�
 原生权限检查在这些回调之前执行；外部执行工具和此前的权限拒绝沿各自原生路径处理。
 
 Startup 回执确认插件加载，每个 Agent 在请求开始前另行通过实际安装检查。看到原生
-Hook 就绪信息后使用 App/API；ACP/TUI、多 worker 启动继续被拒绝。`--reloadable`
-保留独立的请求空闲更新合同；普通启动提供 resident 子作用域、长会话回收，以及 reply
+Hook 就绪信息后使用 App/API；ACP/TUI、多 worker 启动继续被拒绝。
+
+`--reloadable` 要求下游 acting 中间件保持工具名和调用 ID。AW 在进入中间件时选择保护范围。
+下游将别名改派到其他工具可能泄露分片和终态原文。请在进入 AW 前解析别名，或使用会校验派发身份的 resident 模式。
+
+启用热更新结果替换前，同步升级 Service、CLI 和插件并重启 App。
+命中工具在执行结束后交付审核过的结果，无法确认时返回工具错误。其他工具保留原生流式输出。
+
+`--reloadable` 保留独立的请求空闲更新合同；普通启动提供 resident 子作用域、长会话回收，以及 reply
 完整排空后的显式更新。复用的 Agent 在每轮新 reply 预留任务后读取活动策略。
 App startup 在首个 reply 前确认更新就绪；启动策略持续生效，直到更新成功。
 每个确认就绪的回复 Scope 独立保存有界原生回调观测，关闭前排空。已核实的原生身份
@@ -147,3 +156,48 @@ QwenPaw 的 [wheel 构建脚本](https://github.com/kongche-jbw/QwenPaw/blob/099
 
 `aw update` 更新 AW 策略，继续按回复空闲边界生效。AW 的 `tool.before`
 阻断保护经过其 Hook 的后续调用；原生驱动的并发控制由上述 QwenPaw 修复提供。
+
+## 在宿主中审批单次工具调用
+
+自行构造 QwenPaw 2.2.2.post1 Agent 的应用，在内置 AgentScope 2.0.10 下可使用
+Python 适配包的 `QwenPawApprovalPlugin`。生成部署描述符时选择
+`qwenpaw-tool-approvals`。对需要原生审批的 MCP Driver 工具启用
+`permission.request`，对需要策略审批的工具配置带 `ask` 效果的
+`tool.before` Provider 步骤。事件的 `approval_timeout_ms` 指定等待用户答复的期限。
+为每条审批路由选择互不重叠的工具。例如，Driver 权限事件选择
+`native:qwenpaw:fixture__record`，Toolkit 审批步骤选择 `native:qwenpaw:record`。省略选择器会匹配
+所有工具。生成描述符、向 Service 注册或更新策略时，若两个审批入口的事件和步骤
+筛选后仍能命中同一工具，系统会拒绝该配置。
+
+```python
+from aw_sdk_qwenpaw import QwenPawApprovalPlugin
+
+plugin = QwenPawApprovalPlugin.from_config(
+    config_file, descriptor_file=descriptor_file,
+    on_approval_requested=present, tool_cwd=effective_tool_directory,
+)
+plugin.register(api)
+```
+
+在创建 Agent 前，每个 App 注册一次插件。宿主的
+`effective_tool_directory(tool, arguments)` 从具体工具的执行配置读取实际绝对目录。
+与目录无关的工具返回 `None`，无法确定目录时抛出异常。宿主的
+`present(request, cancel_event)` 按 `sessionId` 将请求交给有权审批该会话的用户，
+展示 `toolCall.rawInputJson` 原文、调用 ID、工具名、目录和原因。回调返回
+`allow_once`、`reject_once` 或 `cancelled`，收到取消信号即撤回提示。
+
+主模型和配置的备用模型都使用内置 `OpenAIChatModel`。插件独占模型调用中间件，
+每次尝试推理时核对实际模型，并从模型响应记录工具参数原文，支持流式和非流式调用。
+
+前台工具由静态 Toolkit 注册。命中强制执行的 `ask` 步骤的普通工具实现 `ToolBase.call`，使用标准
+`ToolBase.__call__`，工具中间件链须为空。未选中的工具沿用原生调用链。
+原生确认暂停回复后，在同一会话中恢复该回复，插件会用原始模型参数核对尚未完成的 Toolkit 调用。
+注册的 MCP `DriverCapabilityTool` 沿用原生审批门禁，参与 AW 审批的 Driver 请求只能通过宿主回调批准。
+Console 列表和推送继续展示普通原生请求。原生拒绝、停止会话和超时均可取消受管请求。
+每个 App 安装一个 AW 派发方，原生 ToolCoordinator
+可以位于审批中间件外层。工具命中强制执行的 Toolkit `ask` 步骤或 Driver 实际发起原生审批时，
+插件将模型参数原文与最终调用、Toolkit 实际解析值核对，
+小数舍入、工具变化或目录无法核实都会阻止执行。Driver 创建待审记录时绑定会话、
+根会话、Agent、渠道和用户。仅涉及 shadow 或普通策略步骤的调用沿用 Service 筛选和原生工具派发。
+外部执行、状态注入、动态
+MCP 发现、技能加载器和权限检查后的输入改写不在该 Profile 的验收范围内。

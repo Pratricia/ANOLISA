@@ -85,6 +85,19 @@ fn semantic_sdk(source_id: &str) -> RouteOptions<'_> {
     }
 }
 
+const QWENPAW_APP: ResidentDialect = ResidentDialect {
+    adapter: "qwenpaw",
+    entrypoint: Some("app"),
+    options: Some(|_| super::qwenpaw::route_options(true)),
+    project_after_validation: false,
+    validate: Some(super::qwenpaw::validate_approvals),
+    budget_errors: (
+        "invalid native event budget",
+        "QwenPaw native event budgets must be 1..55000 ms",
+        "QwenPaw native event budgets must be integer milliseconds in 1..55000 ms",
+    ),
+};
+
 const RESIDENT_DIALECTS: &[ResidentDialect] = &[
     ResidentDialect {
         adapter: "qoder-sdk",
@@ -118,24 +131,18 @@ const RESIDENT_DIALECTS: &[ResidentDialect] = &[
         validate: Some(super::sdk::validate_capabilities),
         budget_errors: SDK_BUDGET_ERRORS,
     },
+    QWENPAW_APP,
     ResidentDialect {
-        adapter: "qwenpaw",
-        entrypoint: Some("app"),
-        options: Some(|_| super::qwenpaw::route_options(true)),
-        project_after_validation: false,
-        validate: None,
-        budget_errors: (
-            "invalid native event budget",
-            "QwenPaw native event budgets must be 1..55000 ms",
-            "QwenPaw native event budgets must be integer milliseconds in 1..55000 ms",
-        ),
+        entrypoint: Some("app-tool-approvals"),
+        options: Some(super::qwenpaw::approval_routes),
+        ..QWENPAW_APP
     },
     ResidentDialect {
         adapter: "agentscope",
         entrypoint: Some("factory"),
-        options: Some(|_| super::agentscope::route_options()),
+        options: Some(super::agentscope::route_options),
         project_after_validation: false,
-        validate: None,
+        validate: Some(super::agentscope::validate_sdk),
         budget_errors: (
             "invalid native event budget",
             "AgentScope native event budgets must be 1..55000 ms",
@@ -147,7 +154,7 @@ const RESIDENT_DIALECTS: &[ResidentDialect] = &[
         entrypoint: Some("sdk"),
         options: Some(|_| super::pi::route_options()),
         project_after_validation: false,
-        validate: None,
+        validate: Some(super::pi::validate_approvals),
         budget_errors: (
             "invalid Pi event budget",
             "Pi event budget must be 1..55000 ms",
@@ -285,6 +292,10 @@ pub(crate) fn compile_resident_routes(
             .options
             .ok_or("unsupported resident policy adapter")?;
         let mut options = build(&capabilities.adapter);
+        if super::agentscope::approval_factory(capabilities) {
+            options.events = &["permission.request", "tool.before"];
+            options.include_tool_selectors = true;
+        }
         if dialect.project_after_validation {
             options.event_filter = EventFilter::ProjectAfterValidation(&capabilities.events);
         }
@@ -533,9 +544,8 @@ mod tests {
                 .map(|h| h["step"].as_str().unwrap())
                 .collect();
             assert_eq!(actual_steps, expected_steps, "{adapter}");
-            assert_eq!(
+            assert!(
                 policy["hooks"][0].get("replace_result").is_some(),
-                adapter != "pi",
                 "{adapter}"
             );
             assert_eq!(

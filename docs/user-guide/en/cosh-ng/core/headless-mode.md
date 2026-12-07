@@ -46,6 +46,18 @@ selected servers cause startup to fail.
 An unavailable or unauthorized server returns `mcp_unavailable`. A deployment
 policy that blocks a stdio server returns `execution_forbidden`.
 
+When an MCP text result exceeds the preview limit, Cosh can retain the
+received text and structured content after redaction. The agent receives a
+preview and a result ID, then can read 4 KiB at a time with
+`read_tool_result`, or use `tail: true` to see the end. The ID remains valid
+after context compaction and expires when the task ends. Reading a result
+uses one tool call and does not invoke MCP again.
+
+This works with `--mcp` alone and also works when compaction is disabled.
+The `cosh/read_tool_result` audit policy and the shared 32 MiB task retention
+limit apply. If retention is unavailable, the preview explains why when it
+is truncated. MCP messages larger than 1 MiB still fail at reception.
+
 ### With Skills
 
 Pass `--skill NAME` once per installed [Skill](skills.md). Cosh loads the named
@@ -114,6 +126,12 @@ Add file access when the task also needs to read or edit code:
 cosh --headless --workspace "$PWD" --file-tools=write --exec=host --timeout 10m \
   'Reproduce the failing test, fix it, and rerun it'
 ```
+
+Add `--retain-command-output` with `--exec=host` to let the agent recover
+truncated command output during the task. The `read_tool_result` tool accepts
+the ID shown in the preview. Use `tail: true` to inspect the end of the
+redacted output. Retention is limited to 8 MiB per result and 32 MiB per task.
+When output cannot be retained, the preview includes the reason.
 
 Boundaries of `--exec=host`:
 
@@ -203,13 +221,20 @@ When reading from another transport, skip an unterminated trailing fragment.
 ### Timeouts, budgets, and deployment limits
 
 The default timeout is 2 minutes for text/read tasks and 5 minutes when write
-or host execution is enabled. `--timeout` accepts seconds or minutes up to
-30m, including result output. A blocked or broken output pipe exits nonzero;
-the caller must treat a missing or partial result as unknown. SIGINT and SIGTERM
+or host execution is enabled. Set `--timeout` to a positive integer duration in
+seconds or minutes, such as `60m`. It covers the whole task, including result
+output. A blocked or broken output pipe exits nonzero. The caller must treat a
+missing or partial result as unknown. SIGINT and SIGTERM
 cancel the task and clean up the supervised command group; JSON reports
 `cancelled` when the output transport permits it. SIGKILL and processes that
-deliberately leave the supervised group are not covered. `--max-turns` accepts
-1–50 and defaults to 12. A task also has a fixed 30-call cumulative tool budget.
+deliberately leave the supervised group are not covered.
+
+`--max-turns` limits provider generations and defaults to 12. `--max-tool-calls`
+limits cumulative tool calls across the task and defaults to 30. Both options
+accept integers from 1 to 4,294,967,295. When a tool batch exceeds the
+remaining tool budget, Cosh skips the excess calls and ends the task with
+`max_tool_calls`. A task that needs another generation after reaching its
+generation limit ends with `max_turns`.
 
 Public mode does not load project runtime configuration, Hooks, or Extensions,
 and does not write a resumable transcript. It uses

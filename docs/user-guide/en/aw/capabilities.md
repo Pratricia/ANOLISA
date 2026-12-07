@@ -51,11 +51,17 @@ remain available for read-only mappings.
 | `qwenpaw` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
 | `sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | ✓ |
 
+> `agentscope-factory-approvals` (2.0.6) · `OpenAIChatModel(stream=False), local Toolkit` · `permission.request / ask`, `tool.before / ask`
+
 > `claude-resident-approvals` (Python 0.2.88 / CLI 2.1.161) · `bash` · `permission.request / ask`, `tool.before / ask`
 
 > `hermes-gateway-approvals` (0.23.1) · `terminal` · `permission.request / ask`, `tool.before / ask`
 
 > `openclaw-exec-approvals` (2026.9.6) · `exec` · `tool.before / ask`
+
+> `pi-worker-approvals` (0.84.2, 1.3.0, 1.5.2) · `bash` · `tool.before / ask`
+
+> `qwenpaw-tool-approvals` (2.2.2.post1 / AgentScope 2.0.10) · `Toolkit / MCP Driver` · `permission.request / ask`, `tool.before / ask`
 
 > `qoder-bash-approvals` (SDK 1.0.56 / Worker 1.1.78) · `bash` · `permission.request / ask`, `tool.before / ask`
 
@@ -195,13 +201,13 @@ Public Provider Hook status; see the matrix above for effects supported by each 
 | `tool.before` | Implemented |
 | `tool.after` | Implemented |
 | `permission.request` | Available on the interactive profiles listed above |
-| `compact.before` | Planned |
-| `compact.after` | Planned |
+| `compact.before` | Metadata contract defined; awaiting native profile verification. |
+| `compact.after` | Metadata contract defined; awaiting native profile verification. |
 | `subagent.start` | Planned |
 | `subagent.stop` | Planned |
 | `turn.stop` | Observe in the lifecycle entries above. Block in Claude Python and explicit SDK integration |
 | `session.end` | Observe in the lifecycle entries above |
-| `model.before_request` | Planned |
+| `model.before_request` | Metadata contract defined; awaiting native profile verification. |
 | `runtime.observed` | Planned |
 | `runtime.exited` | Planned |
 | `security.violation` | Implemented for pinned DeepSeek Harness 0.2.1-rc.5; experimental for verified OpenClaw 2026.9.5–2026.9.7 Gateway builds with explicit OpenAI-completions; supports observe and block |

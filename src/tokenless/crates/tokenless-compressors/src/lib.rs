@@ -10,6 +10,7 @@ mod json;
 mod search_results;
 mod tabular;
 mod terminal_cleanup;
+pub mod vcs;
 
 pub use browser_snapshot::{
     BrowserSnapshotCompressor, fold_advance, is_cdt_listing, is_pw_element_line, name_continues,
@@ -27,3 +28,6 @@ pub use search_results::SearchResultsCompressor;
 pub use tabular::{TabularCompressor, TabularMetrics, TabularOperation, TabularOutcome};
 pub use terminal_cleanup::clean_terminal;
 pub use tokenless_protocol::RecoveryMethod;
+pub use vcs::diff::{
+    DiffCompressor, DiffLosslessCandidate, DiffMetrics, DiffOperation, DiffOutcome,
+};

@@ -168,11 +168,18 @@ ls ~/.config/openclaw/plugins/
 ```bash
 # 检查文件系统类型
 df -T /path/to/workspace
-
-# 非 btrfs 时 ws-ckpt 会回退到 rsync
-# 确保工作区路径配置正确
 ws-ckpt config
 ```
+
+打开输出中 `Config file` 指向的文件（通常是 `/etc/ws-ckpt/config.toml`）：
+
+```bash
+sudoedit /etc/ws-ckpt/config.toml
+```
+
+如果是全新安装，且 `btrfs_mount` 指向无效挂载点，删除该配置项，将 `[backend]` 的
+`type` 设为 `"auto"`，再运行 `sudo systemctl restart ws-ckpt`。已有安装请先查看
+[存储后端选择](../ws-ckpt/index.md#存储后端选择)，避免更改后无法访问已有快照。
 
 ---
 

@@ -162,6 +162,9 @@ OPENAI_THINKING_FORMAT_MODELS = {
 DINGTALK_PLUGIN_PACKAGE = "@soimy/dingtalk"
 DINGTALK_CHANNEL_ID = "dingtalk"
 
+EXISTING_CONFIG_SOURCE = "the existing OpenClaw config"
+GENERATED_CONFIG_SOURCE = "the generated OpenClaw config"
+
 
 def deep_merge(base, override):
     result = dict(base)
@@ -181,14 +184,69 @@ def ordered_unique(items):
     return result
 
 
+def describe_json_shape(value):
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "a boolean"
+    if isinstance(value, dict):
+        return "an object"
+    if isinstance(value, list):
+        return "an array"
+    if isinstance(value, str):
+        return "a string"
+    if isinstance(value, (int, float)):
+        return "a number"
+    return f"a {type(value).__name__}"
+
+
+def validate_plugin_allow(config, source):
+    """Return ``plugins.allow`` of a config, rejecting malformed shapes.
+
+    Returns None when the config carries no plugin allowlist. A non-object
+    ``plugins`` value and any ``plugins.allow`` value that is not a list of
+    plugin name strings raise a configuration error instead of being
+    dereferenced or unpacked character by character.
+    """
+    if not isinstance(config, dict) or "plugins" not in config:
+        return None
+
+    plugins = config["plugins"]
+    if not isinstance(plugins, dict):
+        raise SystemExit(
+            f'Invalid OpenClaw config in {source}: "plugins" must be a JSON '
+            f"object, found {describe_json_shape(plugins)}. Fix or remove the "
+            "value, then rerun the installer."
+        )
+    if "allow" not in plugins:
+        return None
+
+    allow = plugins["allow"]
+    if not isinstance(allow, list):
+        raise SystemExit(
+            f'Invalid OpenClaw config in {source}: "plugins.allow" must be a '
+            f"JSON array of plugin names, found {describe_json_shape(allow)}. "
+            "Fix or remove the value, then rerun the installer."
+        )
+    for entry in allow:
+        if not isinstance(entry, str):
+            raise SystemExit(
+                f'Invalid OpenClaw config in {source}: every "plugins.allow" '
+                "entry must be a plugin name string, found "
+                f"{describe_json_shape(entry)}. Fix or remove the value, then "
+                "rerun the installer."
+            )
+    return allow
+
+
 def merge_plugin_allow(existing, merged):
-    existing_allow = existing.get("plugins", {}).get("allow", [])
-    merged_allow = merged.get("plugins", {}).get("allow")
+    existing_allow = validate_plugin_allow(existing, EXISTING_CONFIG_SOURCE)
+    merged_allow = validate_plugin_allow(merged, GENERATED_CONFIG_SOURCE)
     if merged_allow is None:
         return merged
 
     merged.setdefault("plugins", {})["allow"] = ordered_unique(
-        [*existing_allow, *merged_allow]
+        [*(existing_allow or []), *merged_allow]
     )
     return merged
 
@@ -554,6 +612,16 @@ def apply_config(config, config_path, *, dry_run=False):
                 existing = json.load(fh)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise SystemExit(f"Invalid JSON in {config_path}: {exc}") from exc
+        if not isinstance(existing, dict):
+            raise SystemExit(
+                f"Invalid OpenClaw config in {config_path}: top-level JSON "
+                f"value must be an object, found {describe_json_shape(existing)}. "
+                "Fix or remove the file, then rerun the installer."
+            )
+        # Reject malformed plugins / plugins.allow shapes up front, so the
+        # installer never backs up or overwrites the file with a config it
+        # could not merge.
+        validate_plugin_allow(existing, str(config_path))
 
     merged = deep_merge(existing, config)
     merged = merge_plugin_allow(existing, merged)
@@ -601,13 +669,50 @@ def openclaw_env(args, *, base=None):
     return env
 
 
+def _has_path_sep(value):
+    return bool(value) and (os.sep in value or bool(os.altsep and os.altsep in value))
+
+
+def _augment_path(base_path, extra_dirs):
+    entries = [entry for entry in (base_path or "").split(os.pathsep) if entry]
+    added = [d for d in extra_dirs if d and d not in entries]
+    if not added:
+        return os.pathsep.join(entries), False
+    return os.pathsep.join([*entries, *dict.fromkeys(added)]), True
+
+
+def _command_env(cmd, resolved_cmd, env=None):
+    if not cmd or not resolved_cmd:
+        return env
+    base_path = os.environ.get("PATH", "") if env is None else env.get("PATH", "")
+    base_entries = set(filter(None, base_path.split(os.pathsep)))
+    extra_dirs = []
+    resolved_exe = str(resolved_cmd[0])
+    if resolved_exe != str(cmd[0]) and _has_path_sep(resolved_exe):
+        resolved_dir = str(Path(resolved_exe).parent)
+        if resolved_dir not in base_entries:
+            extra_dirs.append(resolved_dir)
+    if extra_dirs or Path(str(cmd[0])).name in ("npm", "openclaw", "node"):
+        node_bin = find_command("node", path_env=base_path)
+        if _has_path_sep(node_bin):
+            extra_dirs.append(str(Path(node_bin).parent))
+    augmented_path, changed = _augment_path(base_path, extra_dirs)
+    if not changed:
+        return env
+    updated = dict(os.environ if env is None else env)
+    updated["PATH"] = augmented_path
+    return updated
+
+
 def run_command(cmd, *, env=None, dry_run=False, check=True, timeout=None, capture_output=False):
-    print("  $ " + " ".join(cmd), flush=True)
+    resolved_cmd = resolve_command(cmd, env=env)
+    run_env = _command_env(cmd, resolved_cmd, env=env)
+    print("  $ " + " ".join(resolved_cmd), flush=True)
     if dry_run:
-        return subprocess.CompletedProcess(cmd, 0)
+        return subprocess.CompletedProcess(resolved_cmd, 0)
     return subprocess.run(
-        cmd,
-        env=env,
+        resolved_cmd,
+        env=run_env,
         check=check,
         timeout=timeout,
         capture_output=capture_output,
@@ -615,8 +720,9 @@ def run_command(cmd, *, env=None, dry_run=False, check=True, timeout=None, captu
     )
 
 
-def find_command(name):
-    search_dirs = os.environ.get("PATH", "").split(os.pathsep)
+def find_command(name, *, path_env=None):
+    raw_path = os.environ.get("PATH", "") if path_env is None else path_env
+    search_dirs = raw_path.split(os.pathsep)
     search_dirs.extend(["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
     for directory in search_dirs:
         if not directory:
@@ -627,14 +733,25 @@ def find_command(name):
     return ""
 
 
+def resolve_command(cmd, *, env=None):
+    if not cmd or _has_path_sep(str(cmd[0])):
+        return cmd
+    path_env = env.get("PATH", "") if env is not None else None
+    resolved = find_command(str(cmd[0]), path_env=path_env)
+    return [resolved, *cmd[1:]] if resolved else cmd
+
+
 def command_exists(name):
     return bool(find_command(name))
 
 
 def command_output(cmd):
+    resolved_cmd = resolve_command(cmd)
+    run_env = _command_env(cmd, resolved_cmd)
     try:
         result = subprocess.run(
-            cmd,
+            resolved_cmd,
+            env=run_env,
             check=False,
             capture_output=True,
             text=True,
@@ -654,11 +771,13 @@ def node_major():
 
 
 def sudo_command(cmd):
+    resolved_cmd = resolve_command(cmd)
     if os.geteuid() == 0:
-        return cmd
-    if not command_exists("sudo"):
+        return resolved_cmd
+    sudo_bin = find_command("sudo")
+    if not sudo_bin:
         raise SystemExit("sudo is required for package installation.")
-    return ["sudo", *cmd]
+    return [sudo_bin, *resolved_cmd]
 
 
 def has_package_manager():
@@ -812,10 +931,17 @@ def npm_install_openclaw(args):
         )
         return
 
-    if not command_exists("sudo"):
+    sudo_bin = find_command("sudo")
+    if not sudo_bin:
         raise SystemExit("sudo is required for global npm install.")
 
-    sudo_env = []
+    env_bin = find_command("env") or "env"
+    npm_bin = find_command("npm") or "npm"
+    node_bin = find_command("node")
+    extra_dirs = [str(Path(p).parent) for p in (npm_bin, node_bin) if _has_path_sep(p)]
+    sudo_path, _ = _augment_path(os.environ.get("PATH", ""), extra_dirs)
+
+    sudo_env = [f"PATH={sudo_path}"] if extra_dirs and sudo_path else []
     if args.npm_registry:
         sudo_env.append(f"NPM_CONFIG_REGISTRY={args.npm_registry}")
     for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]:
@@ -824,7 +950,7 @@ def npm_install_openclaw(args):
             sudo_env.append(f"{name}={value}")
 
     run_command(
-        ["sudo", "env", *sudo_env, "npm", "install", "-g", args.openclaw_package],
+        [sudo_bin, env_bin, *sudo_env, npm_bin, "install", "-g", args.openclaw_package],
         dry_run=args.dry_run,
     )
 
@@ -920,7 +1046,7 @@ def gateway_port_listeners(args):
 def process_command(pid):
     try:
         result = subprocess.run(
-            ["ps", "-p", str(pid), "-o", "command="],
+            resolve_command(["ps", "-p", str(pid), "-o", "command="]),
             check=False,
             capture_output=True,
             text=True,

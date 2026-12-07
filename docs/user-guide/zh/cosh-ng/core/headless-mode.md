@@ -37,6 +37,15 @@ cosh --headless --mcp inventory --mcp metrics --output json \
 选中的服务之间如果有工具名冲突，任务会在启动阶段失败。服务不可用或未授权时返回 `mcp_unavailable`，
 部署策略禁止启动 stdio 服务时返回 `execution_forbidden`。
 
+MCP 文本结果超过预览上限时，Cosh 可以脱敏并留存已接收的文本和结构化结果。
+Agent 先收到预览和结果 ID，再用 `read_tool_result` 按每页最多 4 KiB 回读，
+或用 `tail: true` 看末尾。上下文压缩后仍使用同一个 ID，任务结束后 ID 失效。
+每次回读计入工具调用额度，且不会再次调用 MCP。
+
+仅启用 `--mcp` 即可使用，关闭上下文压缩也可按需回读。留存受
+`cosh/read_tool_result` 审计策略和任务共享的 32 MiB 留存额度约束。
+无法留存且需要截断时，预览会说明原因。超过 1 MiB 的 MCP 消息在接收时会报错。
+
 ### 使用 Skills
 
 用 `--skill NAME` 指定已安装的 [Skill](skills.md)，每个 Skill 传一次参数。
@@ -100,6 +109,11 @@ cosh --headless --workspace "$PWD" --exec=host --timeout 10m \
 cosh --headless --workspace "$PWD" --file-tools=write --exec=host --timeout 10m \
   '复现失败测试，修复并重跑'
 ```
+
+与 `--exec=host` 一起传入 `--retain-command-output`，Agent 可在本次任务中
+用预览里的 ID 调用 `read_tool_result`，回读超出预览的脱敏命令输出。
+用 `tail: true` 查看末尾。每条结果最多留存 8 MiB，每次任务合计 32 MiB。
+无法留存时，预览会给出原因。
 
 `--exec=host` 的边界：
 
@@ -176,11 +190,16 @@ Cosh 结束任务并发出 `output_limit` 结果。工具事件超过当前平�
 ### 超时、预算和部署限制
 
 文本和只读任务默认超时 2 分钟，写入或宿主执行默认 5 分钟。
-`--timeout` 接受秒或分钟，上限 30m，并覆盖结果输出。输出管道阻塞或断开
-时非零退出，调用方须将缺失或不完整结果视为未知。SIGINT、SIGTERM 会取消
+`--timeout` 接受正整数秒数或分钟数，例如 `60m`。它覆盖整次任务及结果输出。
+输出管道阻塞或断开时非零退出，调用方须将缺失或不完整结果视为未知。
+SIGINT、SIGTERM 会取消
 任务并清理受监督命令组；输出通道可用时 JSON 返回 `cancelled`。
 SIGKILL 和主动脱离受监督组的进程不在此保证内。
-`--max-turns` 接受 1–50，默认 12。每次任务另有固定的累计 30 次工具调用预算。
+
+`--max-turns` 限制 Provider 生成轮次，默认 12。`--max-tool-calls` 限制整次任务的
+累计工具调用次数，默认 30。两个选项都接受 1 到 4,294,967,295 的整数。
+工具批次超过剩余调用预算时，Cosh 跳过超额调用并以 `max_tool_calls` 结束任务。
+任务用完生成轮次预算后仍需继续生成时，以 `max_turns` 结束。
 
 公开模式不加载项目运行配置、Hooks 和 Extensions，
 也不写可恢复 transcript。它使用受信用户／系统配置，无需进入交互登录。

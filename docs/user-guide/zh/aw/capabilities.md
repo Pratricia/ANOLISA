@@ -45,11 +45,17 @@ JSON 字符串编码。可写路径支持内置字典、列表和元组，只读
 | `qwenpaw` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | × | ✓ | ✓ | × |
 | `sdk` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | × | × | ✓ | ✓ | ✓ | ✓ |
 
+> `agentscope-factory-approvals` (2.0.6) · `OpenAIChatModel(stream=False), local Toolkit` · `permission.request / ask`, `tool.before / ask`
+
 > `claude-resident-approvals` (Python 0.2.88 / CLI 2.1.161) · `bash` · `permission.request / ask`, `tool.before / ask`
 
 > `hermes-gateway-approvals` (0.23.1) · `terminal` · `permission.request / ask`, `tool.before / ask`
 
 > `openclaw-exec-approvals` (2026.9.6) · `exec` · `tool.before / ask`
+
+> `pi-worker-approvals` (0.84.2, 1.3.0, 1.5.2) · `bash` · `tool.before / ask`
+
+> `qwenpaw-tool-approvals` (2.2.2.post1 / AgentScope 2.0.10) · `Toolkit / MCP Driver` · `permission.request / ask`, `tool.before / ask`
 
 > `qoder-bash-approvals` (SDK 1.0.56 / Worker 1.1.78) · `bash` · `permission.request / ask`, `tool.before / ask`
 
@@ -168,13 +174,13 @@ AgentScope 和 QwenPaw 需要应用持有明确的关闭动作。回复结束、
 | `tool.before` | 已实现 |
 | `tool.after` | 已实现 |
 | `permission.request` | 见上表支持此事件的交互 Profile |
-| `compact.before` | 规划中 |
-| `compact.after` | 规划中 |
+| `compact.before` | 已定义元数据合同，待原生 Profile 验收。 |
+| `compact.after` | 已定义元数据合同，待原生 Profile 验收。 |
 | `subagent.start` | 规划中 |
 | `subagent.stop` | 规划中 |
 | `turn.stop` | 观察能力见生命周期接点。Claude Python 和通用 SDK 支持阻断 |
 | `session.end` | 观察能力见生命周期接点 |
-| `model.before_request` | 规划中 |
+| `model.before_request` | 已定义元数据合同，待原生 Profile 验收。 |
 | `runtime.observed` | 规划中 |
 | `runtime.exited` | 规划中 |
 | `security.violation` | 已实现于固定版本的 DeepSeek Harness 0.2.1-rc.5；OpenClaw 2026.9.5–2026.9.7 已验证构建的显式 OpenAI-completions Gateway 路径提供实验性支持；支持观察和阻断 |

@@ -56,6 +56,10 @@
     "aw-cli/test/deployment_descriptor"
   ],
   "cases": {
+    "pi-worker-approvals": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::pi::tests::approval_binds_the_opt_in_profile_and_original_bash_call"
+    },
     "package-doctor-files": {
       "target": "aw-cli/test/inventory",
       "test": "list_keeps_recorded_packages_while_doctor_reports_missing_files"
@@ -674,7 +678,7 @@
     },
     "scope-pi-close": {
       "target": "aw-cli/test/pi",
-      "test": "tool_scope::all_skipped_callbacks_close_and_native_permissions_keep_precedence"
+      "test": "tool_scope::unmatched_events_stay_closed_and_native_permissions_keep_precedence"
     },
     "scope-pi-result": {
       "target": "aw-cli/test/pi",
@@ -1134,15 +1138,15 @@
     },
     "hermes-native-veto": {
       "target": "aw-adapter/lib/aw_adapter",
-      "test": "reload::tests::hermes_native_json_veto_survives_later_approval"
+      "test": "reload::tests::hermes::hermes_native_json_veto_survives_later_approval"
     },
     "hermes-native-input-success": {
       "target": "aw-adapter/lib/aw_adapter",
-      "test": "reload::tests::hermes_success_keeps_the_submission_json_envelope"
+      "test": "reload::tests::hermes::hermes_success_keeps_the_submission_json_envelope"
     },
     "hermes-native-skill-policy": {
       "target": "aw-adapter/lib/aw_adapter",
-      "test": "reload::tests::hermes_skill_plan_selects_only_matching_checks_and_preserves_budget"
+      "test": "reload::tests::hermes::hermes_skill_plan_selects_only_matching_checks_and_preserves_budget"
     },
     "sdk-scope-observation-failure": {
       "target": "aw-service/lib/aw_service",
@@ -1340,6 +1344,10 @@
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::deepseek::tests::single_use_approval_requires_the_pinned_cordis_profile"
     },
+    "qwenpaw-tool-approvals": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::qwenpaw::approvals::tests::ask_requires_the_pinned_application_presenter_profile"
+    },
     "deepseek-harness-lifecycle-hooks": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::deepseek::tests::lifecycle_preserves_the_committed_turn_reason"
@@ -1368,6 +1376,10 @@
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::claude_sdk::tests::sdk_session_reports_require_initialized_session_and_disconnect_reason"
     },
+    "agentscope-factory-approvals": {
+      "target": "aw-adapter/lib/aw_adapter",
+      "test": "adapters::agentscope::tests::single_use_approvals_bind_the_pinned_factory_and_native_call"
+    },
     "agentscope-session-start": {
       "target": "aw-adapter/lib/aw_adapter",
       "test": "adapters::agentscope::tests::session_start_uses_first_native_reply_identity"
@@ -1383,6 +1395,14 @@
   },
   "agents": {
     "agentscope": {
+      "approval_profiles": {
+        "agentscope-factory-approvals": {
+          "version": "2.0.6",
+          "tool": "OpenAIChatModel(stream=False), local Toolkit",
+          "events": ["permission.request", "tool.before"],
+          "cases": ["agentscope-factory-approvals"]
+        }
+      },
       "events": {
         "tool.before": {
           "observe": [
@@ -1740,6 +1760,14 @@
       ]
     },
     "pi": {
+      "approval_profiles": {
+        "pi-worker-approvals": {
+          "version": "0.84.2, 1.3.0, 1.5.2",
+          "tool": "bash",
+          "events": ["tool.before"],
+          "cases": ["pi-worker-approvals"]
+        }
+      },
       "events": {
         "tool.before": {
           "observe": [
@@ -1940,6 +1968,14 @@
       ]
     },
     "qwenpaw": {
+      "approval_profiles": {
+        "qwenpaw-tool-approvals": {
+          "version": "2.2.2.post1 / AgentScope 2.0.10",
+          "tool": "Toolkit / MCP Driver",
+          "events": ["permission.request", "tool.before"],
+          "cases": ["qwenpaw-tool-approvals"]
+        }
+      },
       "events": {
         "session.start": {
           "observe": [

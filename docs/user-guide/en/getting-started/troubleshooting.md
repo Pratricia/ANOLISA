@@ -168,11 +168,20 @@ ls ~/.config/openclaw/plugins/
 ```bash
 # Check filesystem type
 df -T /path/to/workspace
-
-# ws-ckpt will fall back to rsync if btrfs is unavailable
-# Ensure workspace path is correctly configured
 ws-ckpt config
 ```
+
+Open the `Config file` shown in the output (normally `/etc/ws-ckpt/config.toml`):
+
+```bash
+sudoedit /etc/ws-ckpt/config.toml
+```
+
+If a fresh installation points `btrfs_mount` at an invalid mount, remove that
+setting, set `[backend]`'s `type` to `"auto"`, and restart with
+`sudo systemctl restart ws-ckpt`. For an existing installation, check
+[storage backend selection](../ws-ckpt/index.md#storage-backend-selection)
+before changing storage so you do not lose access to existing snapshots.
 
 ---
 

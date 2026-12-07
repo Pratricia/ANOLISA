@@ -147,9 +147,11 @@ const PUBLIC_HEADLESS_HELP: &str = concat!(
     "  --file-tools MODE        none, read, or write (default: none)\n",
     "  --exec=host              Allow model-selected commands as the calling user\n",
     "                           (not a Cosh sandbox; host permissions still apply)\n",
+    "  --retain-command-output  Keep truncated command output for this task\n",
     "  --mcp SERVER             Enable a configured MCP server (repeatable)\n",
     "  --skill NAME             Load an installed Skill (repeatable)\n",
-    "  --max-turns N            Provider generations, 1-50 (default: 12)\n",
-    "  --timeout DURATION       Seconds or minutes, up to 30m\n",
+    "  --max-turns N            Provider generations, positive integer (default: 12)\n",
+    "  --max-tool-calls N       Cumulative task tool calls, positive integer (default: 30)\n",
+    "  --timeout DURATION       Task timeout in positive seconds or minutes\n",
     "  --help                   Show this help without contacting a provider\n",
 );

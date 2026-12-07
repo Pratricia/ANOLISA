@@ -3,6 +3,40 @@ use asc_policy_types::cedar::CedarPolicySource;
 use landlock::AccessFs;
 use std::path::Path;
 
+use crate::DiagnosticKind;
+use crate::launch::file_access_for_abi;
+
+#[test]
+fn projects_only_the_requested_filesystem_permissions_available_in_each_abi() {
+    let source = CedarPolicySource {
+        schema: asc_policy_cedar::schema::embedded_reference(),
+        text: r#"
+permit(principal, action == SecCore::Action::"file.write", resource is SecCore::File)
+when { (resource.path == "/out" || resource.path like "/out/*") ||
+       resource.path == "/report" || resource.path == "/dev/null" };
+"#
+        .into(),
+    };
+    let out = Scope::new("/out", true).unwrap();
+    let report = Scope::new("/report", false).unwrap();
+    let null = Scope::new("/dev/null", false).unwrap();
+    for abi in 1..=5 {
+        let selected = file_access_for_abi(abi);
+        let plan = compile(&source, Path::new("/usr/bin/bash"), 1000, selected).unwrap();
+        assert_eq!(plan.access[&out].contains(AccessFs::Refer), abi >= 2);
+        assert_eq!(plan.access[&out].contains(AccessFs::Truncate), abi >= 3);
+        assert_eq!(plan.access[&out].contains(AccessFs::IoctlDev), abi >= 5);
+        assert!(!plan.access[&report].contains(AccessFs::IoctlDev));
+        assert_eq!(plan.access[&null].contains(AccessFs::IoctlDev), abi >= 5);
+        assert!(!plan.access[&null].contains(AccessFs::Truncate));
+        assert!(
+            plan.access
+                .values()
+                .all(|access| selected.contains(*access))
+        );
+    }
+}
+
 #[test]
 fn projected_grants_preserve_explicit_rights_and_skip_unrelated_statements() {
     let tmp = tempfile::tempdir().unwrap();
@@ -23,7 +57,13 @@ permit(principal, action == SecCore::Action::"file.exec", resource is SecCore::F
 "#,
         ),
     };
-    let plan = compile(&source, Path::new("/usr/bin/bash"), 1000).unwrap();
+    let plan = compile(
+        &source,
+        Path::new("/usr/bin/bash"),
+        1000,
+        file_access_for_abi(3),
+    )
+    .unwrap();
     let scope = |leaf: &str, tree: bool| Scope::new(&format!("{root}/{leaf}"), tree).unwrap();
     let rights = |leaf: &str, tree: bool| plan.access[&scope(leaf, tree)];
     assert_eq!(
@@ -36,17 +76,21 @@ permit(principal, action == SecCore::Action::"file.exec", resource is SecCore::F
         content_access() | AccessFs::ReadFile
     );
     assert!(!plan.access.contains_key(&scope("credentials", true)));
-    assert!(plan.unenforced_restrictions.is_empty());
     assert!(
         plan.diagnostics
             .iter()
-            .any(|message| message.contains("Cedar statement network: skipped non-file"))
+            .all(|diagnostic| diagnostic.kind != DiagnosticKind::Unenforced)
     );
-    assert!(
-        plan.diagnostics
-            .iter()
-            .any(|message| message.contains("Cedar statement exec: skipped grant"))
-    );
+    assert!(plan.diagnostics.iter().any(|message| {
+        message
+            .to_string()
+            .contains("Cedar statement network: skipped non-file")
+    }));
+    assert!(plan.diagnostics.iter().any(|message| {
+        message
+            .to_string()
+            .contains("Cedar statement exec: skipped grant")
+    }));
 }
 
 #[test]
@@ -68,11 +112,28 @@ when { resource.path == "/private" &&
 "#
         .into(),
     };
-    let plan = compile(&source, Path::new("/usr/bin/bash"), 1000).unwrap();
+    let plan = compile(
+        &source,
+        Path::new("/usr/bin/bash"),
+        1000,
+        file_access_for_abi(3),
+    )
+    .unwrap();
     assert!(plan.access.is_empty());
-    assert!(plan.unenforced_restrictions.is_empty());
+    assert!(
+        plan.diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.kind == DiagnosticKind::Mapped)
+    );
+    assert!(
+        plan.diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.kind != DiagnosticKind::Unenforced)
+    );
     assert!(plan.diagnostics.iter().any(|message| {
-        message.contains("runtime advice unavailable; withholding matching grants")
+        message
+            .to_string()
+            .contains("runtime advice unavailable; withholding matching grants")
     }));
 }
 
@@ -115,7 +176,13 @@ when { resource.path == "/" || resource.path like "//*" };
 "#
         .into(),
     };
-    let plan = compile(&source, Path::new("/usr/bin/bash"), 1000).unwrap();
+    let plan = compile(
+        &source,
+        Path::new("/usr/bin/bash"),
+        1000,
+        file_access_for_abi(3),
+    )
+    .unwrap();
     let tree = |path| Scope::new(path, true).unwrap();
     assert_eq!(
         plan.access,
@@ -135,7 +202,8 @@ when { resource.path == "/" || resource.path like "//*" };
         assert!(
             plan.diagnostics
                 .iter()
-                .any(|message| message.starts_with(diagnostic)),
+                .any(|message| message.kind == DiagnosticKind::Narrowed
+                    && message.to_string().starts_with(diagnostic)),
             "{diagnostic}: {:?}",
             plan.diagnostics
         );
@@ -147,11 +215,12 @@ when { resource.path == "/" || resource.path like "//*" };
         "Cedar statement pattern: skipped restriction",
     ] {
         assert!(
-            plan.unenforced_restrictions
+            plan.diagnostics
                 .iter()
-                .any(|message| message.starts_with(restriction)),
+                .any(|message| message.kind == DiagnosticKind::Unenforced
+                    && message.to_string().starts_with(restriction)),
             "{restriction}: {:?}",
-            plan.unenforced_restrictions
+            plan.diagnostics
         );
     }
 }

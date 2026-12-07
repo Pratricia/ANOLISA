@@ -121,13 +121,18 @@ impl Runtime {
                 .ok_or_else(|| rejected("sdk_step_unavailable"))?
                 .to_owned();
             let report_observer = on_error == "report"
-                && route.approval_timeout_ms().is_some()
-                && instance.host.steps().iter().any(|s| {
-                    s.event == event && s.step_id == step && matches!(
+                && (route.approval_timeout_ms().is_some()
+                    || aw_adapter::callback::supports_sdk_observer_report(
+                        &instance.host.capabilities().adapter,
+                        event,
+                    )) && instance.host.steps().iter().any(|s| {
+                s.event == event
+                    && s.step_id == step
+                    && matches!(
                         &s.execution, aw_core::admission::StepExecution::Provider { effects, .. }
                         if effects.iter().all(|effect| effect == "observe")
                     )
-                });
+            });
             (
                 instance.host.capabilities().adapter.clone(),
                 NativeContext {
@@ -179,14 +184,28 @@ impl Runtime {
             adapter.reply(false)
         } else {
             let has_projection = normalized["tool"].get("result_projection").is_some();
-            let handle: EventHandle = serde_json::from_value(self.open_hook(
-                None,
-                id.into(),
-                normalized,
-                input,
-                deadline,
-            )?)
-            .map_err(|_| rejected("sdk_event_invalid"))?;
+            // Completion frames bind a separate snapshot. Only the original
+            // direct callback can be reconstructed from the retained native value.
+            let direct = normalized["native"].get("aw_completion").is_none();
+            let opened = match self.open_hook(None, id.into(), normalized, input, deadline) {
+                Err(crate::Error::Rejected(code)) if direct && code == "event_size_limit" => {
+                    // Rebuild only on overflow, keeping the ordinary path free of extra copies.
+                    let normalized = adapter
+                        .normalize(&context, event, &native)
+                        .map_err(|_| rejected("sdk_input_invalid"))?;
+                    let input =
+                        serde_json::to_vec(&native).map_err(|_| rejected("sdk_input_invalid"))?;
+                    self.record_unselected_gap(id, normalized, input, deadline)?;
+                    let reply = adapter.reply(false);
+                    let NativeExit::Code(code) = reply.exit else {
+                        return Err(rejected("sdk_callback_signal"));
+                    };
+                    return Ok(json!({"code":code,"stdout":reply.stdout,"stderr":reply.stderr}));
+                }
+                result => result?,
+            };
+            let handle: EventHandle =
+                serde_json::from_value(opened).map_err(|_| rejected("sdk_event_invalid"))?;
             let invoked = self.invoke_event_step(
                 &handle.event_id,
                 id,
@@ -211,32 +230,20 @@ impl Runtime {
                 value["kind"] == "native" && value.get("input_replacement").is_none()
             });
             let result = invoked.and_then(|value| {
-                // The step was consumed and audited. An RPC error would make
-                // the SDK close the event before the following approval.
-                if report_observer
-                    && value["failure_action"] == "report"
-                    && aw_adapter::callback::recoverable_provider_fault(&value)
-                {
-                    diagnostics.extend_from_slice(b"AW observer failed; see the instance audit\n");
-                    return Ok(adapter.reply(false));
-                }
-                let withheld = aw_adapter::callback::unprojected_result(
-                    &adapter_id,
-                    &on_error,
-                    replacement_step.as_deref() == Some(step),
+                aw_adapter::callback::StepDelivery {
+                    on_error: &on_error,
+                    replaces_result: replacement_step.as_deref() == Some(step),
                     has_projection,
-                    &value,
-                );
-                aw_adapter::callback::response(
+                    report_observer,
+                }
+                .reply(
                     adapter,
-                    event,
-                    &on_error,
-                    value,
                     &adapter_id,
+                    event,
                     &native,
+                    value,
                     &mut diagnostics,
                 )
-                .map(|output| withheld.unwrap_or(output))
                 .map_err(|error| match error {
                     aw_adapter::Error::ProviderCheckFailed => rejected("sdk_provider_check_failed"),
                     _ => rejected("sdk_step_failed"),
@@ -280,12 +287,12 @@ impl Runtime {
         };
         let mut reply = json!({"code":code,"stdout":output.stdout,"stderr":diagnostics});
         if let Some(directive) = directive {
-            if directive["type"] == "replace_input" {
-                if let Some(raw) = replacement_json {
-                    reply["replacement_json"] = raw;
-                }
-            }
             reply["directive"] = directive;
+        }
+        if reply["directive"]["type"] == "replace_input" || native.get("raw_input_json").is_some() {
+            if let Some(raw) = replacement_json {
+                reply["replacement_json"] = raw;
+            }
         }
         Ok(reply)
     }

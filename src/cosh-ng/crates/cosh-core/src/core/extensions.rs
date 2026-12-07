@@ -80,7 +80,7 @@ impl CoshCore {
             execution_profile,
             execution_profile
                 .is_public_headless()
-                .then(|| PublicHeadlessRuntime::new(vec![loaded_policy])),
+                .then(|| PublicHeadlessRuntime::new(vec![loaded_policy], None)),
             None,
         )
     }
@@ -161,7 +161,6 @@ impl CoshCore {
             public: public_runtime,
             request_counter: AtomicU32::new(0),
             truncator: OutputTruncator::default(),
-            loop_detector: LoopDetector::new(),
             client_capabilities: crate::protocol::ClientControlCapabilities::default(),
             trial_access: None,
             trial_identity_provider: None,

@@ -1,9 +1,10 @@
 /** Compose AW with Pi's installed callbacks, preserving native permission and result semantics. */
-import { run } from "./transport.mjs";
+import { callbackFailure, selectsTool } from "./tool-hooks.mjs";
+import { NativeInputLimit, run } from "./transport.mjs";
 import { modelProducer } from "./producer.mjs";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
+import { realpathSync, readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
 
 export function configuration(config = JSON.parse(readFileSync(process.env.AW_NATIVE_CONFIG, "utf8"))) {
   for (const key of ["executable", "binding", "ready_path", "ready_token"]) {
@@ -25,6 +26,8 @@ export function validateRoutes(config) {
       (hook.on_error === "withhold_result" && hook.event !== "tool.after") ||
       [hook.event_tools, hook.step_tools].some(selectors => selectors !== undefined &&
         (!Array.isArray(selectors) || !selectors.length || selectors.some(s => typeof s !== "string"))) ||
+      (hook.replace_result !== undefined && hook.replace_result !==
+        (hook.event === "tool.after" && hook.step === config.replacement_step)) ||
       (hook.post_permission !== undefined && typeof hook.post_permission !== "boolean") ||
       (hook.post_permission === true && (hook.event !== "tool.before" || hook.replace_input !== true)) ||
       !Number.isInteger(hook.budget_ms) ||
@@ -47,11 +50,13 @@ export function validateRoutes(config) {
   return config;
 }
 
-// Pi retains the native name as the normalized tool name.
-function matchesTool(selectors, name) {
-  return selectors === undefined || selectors.some(selector => selector.startsWith("native:")
-    ? selector === `native:pi:${name}` || selector === "native:pi:*"
-    : selector === "*" || selector === name);
+function observes(routes, name) {
+  const shadow = routes[0]?.shadow;
+  return !!shadow && selected(shadow, name);
+}
+
+export function selected(hook, name) {
+  return selectsTool(hook, name, "pi");
 }
 
 function identifier(value, label) {
@@ -65,24 +70,26 @@ function identifier(value, label) {
   return value;
 }
 
-async function invoke(config, hook, payload, signal) {
+async function invoke(config, hook, payload, signal, verify) {
   const input = Buffer.from(JSON.stringify(payload));
   if (input.length > 1024 * 1024) throw new Error("native_input_limit");
   if (signal?.aborted) throw new Error("callback_aborted");
   // A scoped invoke can await before encoding. Bind replacement validation and
   // adoption to the same wire snapshot even if the tool retains its result.
   if (hook.event === "tool.after" && hook.step === config.replacement_step)
-    payload = JSON.parse(input);
+    payload = { ...JSON.parse(input), tool_call: payload.tool_call };
   const response = config.scope
     ? (hook.event === "session.end"
         ? await config.scope.command("invoke", {
             scope: config.scope.handle, native_input: input.toString("utf8"),
           }, hook.budget_ms + 3000, hook)
-        : await config.scope.invoke(hook, payload, signal))
+        : await config.scope.invoke(hook, payload, signal, verify))
     : await run(config.executable, ["hook", "--adapter", "pi", "--binding", config.binding,
         "--event", hook.event, "--step", hook.step, "--on-error", hook.on_error],
         input, hook.budget_ms + 3000, signal);
   const { code, stdout } = response;
+  if (verify && code === 2 && response.reasonCode)
+    return { block: true, reason: response.reasonCode };
   if (code !== 0) throw new Error(`callback_exit_${code}`);
   let directive;
   try { directive = stdout.length ? JSON.parse(stdout.toString("utf8")) : {}; }
@@ -106,8 +113,12 @@ async function invoke(config, hook, payload, signal) {
       (hook.event !== "tool.before" ||
        Object.keys(directive).length !== 1 || !directive.aw_updated_input || typeof directive.aw_updated_input !== "object" ||
        Array.isArray(directive.aw_updated_input))) throw new Error("invalid_pi_input_replacement");
+  if (verify && directive.aw_updated_input) {
+    // Bind the ledger to Provider number tokens as well as Pi's executable projection.
+    directive.wireInput = config.scope.approvalInput(response.replacementJson, directive.aw_updated_input);
+  }
   if (Object.hasOwn(directive, "aw_withheld") &&
-      (hook.event !== "tool.after" || hook.on_error !== "withhold_result" ||
+      (hook.event !== "tool.after" || (hook.on_error !== "withhold_result" && hook.step !== config.replacement_step) ||
        directive.aw_withheld !== true || Object.keys(directive).length !== 1))
     throw new Error("unauthorized_pi_withholding");
   if (Object.hasOwn(directive, "aw_replacement")) {
@@ -182,27 +193,31 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
   const previousAfter = agent.afterToolCall;
   const active = new Map();
   const checkedResults = new Map();
-  const producer = scope ? modelProducer(scope) : null;
   const beforeRoutes = config.hooks.filter(
     (hook) => hook.event === "tool.before",
   );
+  const askRoutes = beforeRoutes.filter(hook => hook.ask);
+  const producer = scope ? modelProducer(scope, askRoutes.length > 0) : null;
   const inputRoute = beforeRoutes.find(hook => hook.replace_input);
   const afterRoutes = config.hooks.filter(
     (hook) => hook.event === "tool.after",
   );
+  const protects = (hook) => hook.on_error === "withhold_result" || hook.step === config.replacement_step;
+  const protectsTool = name => afterRoutes.some(hook => protects(hook) && selected(hook, name));
   const strict = afterRoutes.some(hook => hook.on_error === "withhold_result");
   const previousEvents = agent.processEvents;
   if (strict && typeof previousEvents !== "function")
     throw new Error("AW strict Pi output requires the native event dispatch seam");
-  const evaluate = async (routes, payload, signal, rewrite = false) => {
+  const evaluate = async (routes, payload, signal, rewrite = false, verify) => {
     let withhold = false;
     for (const hook of routes) {
       try {
-        const directive = await invoke(config, hook, payload, signal);
+        const directive = await invoke(config, hook, payload, signal, verify);
+        verify?.();
         if (directive.aw_updated_input) {
           // Service publishes checked arguments on the final callback, including early rewrites.
           if (!rewrite || hook !== routes.at(-1)) throw new Error("invalid_pi_input_replacement");
-          return { input: directive.aw_updated_input };
+          return { input: directive.aw_updated_input, wireInput: directive.wireInput };
         }
         if (directive.aw_withheld) { withhold = true; continue; }
         if (Object.hasOwn(directive, "aw_replacement"))
@@ -213,29 +228,21 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
             reason: directive.reason ?? "Blocked by AW policy",
           };
       } catch (error) {
-        process.stderr.write(
-          `AW ${hook.event} step ${hook.step} failed: ${error.message}; on_error=${hook.on_error}\n`,
-        );
-        // A report-configured fault keeps the unchecked native result and
-        // lets the session continue: identity, cleanup and cancellation
-        // failures latch scope.failed on their own before reaching here.
-        if (
-          config.scope &&
-          error.message !== "callback_aborted" &&
-          !config.scope.failed &&
-          hook.event === "tool.after" &&
-          hook.on_error === "report"
-        ) {
+        process.stderr.write(`AW ${hook.event} step ${hook.step} failed; cause=${callbackFailure(error)}; on_error=${hook.on_error}\n`);
+        if (hook.event === "tool.after") {
+          signal?.throwIfAborted();
+          scope?.checkExecution();
+          // Finish the ordered event even after one callback failed.
+          if (protects(hook) && selected(hook, payload.tool_call.name)) withhold = true;
           continue;
         }
-        if (config.scope) {
-          config.scope.failed = true;
-          agent.abort();
-          throw new Error("AW managed task stopped after a callback failure");
-        }
-        if (hook.event === "tool.after" && hook.on_error === "withhold_result")
-          throw new Error("AW post-tool check failed; result withheld by policy");
-        if (hook.event === "tool.before" && hook.on_error === "block") {
+        signal?.throwIfAborted();
+        scope?.checkExecution();
+        // An unmatched callback may only be opening the event for a shadow
+        // or a later mandatory step. Keep walking the ordered callbacks.
+        if (hook.shadow?.only || !selected(hook, payload.tool_call.name)) continue;
+        if (scope) throw new Error("AW managed task stopped after a callback failure");
+        if (hook.on_error === "block") {
           return {
             block: true,
             reason:
@@ -248,59 +255,117 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
   };
   const nativeBefore = async (context, signal, checked) => {
     if (!previousBefore) return;
-    if (!checked) return previousBefore.call(agent, context, signal);
     // Pi retains validated args for execution, including while it prepares parallel calls.
-    const view = { ...context, args: structuredClone(context.args) };
-    const result = await previousBefore.call(agent, view, signal);
-    if (result?.block || isDeepStrictEqual(view.args, context.args)) return result;
+    const view = checked ? { ...context, args: structuredClone(context.args) } : context;
+    let result;
+    try { result = await previousBefore.call(agent, view, signal); }
+    catch (error) {
+      if (!scope || signal?.aborted) throw error;
+      scope.checkExecution();
+      return { block: true, reason: "Native pre-tool callback failed" };
+    }
+    if (!checked || result?.block || isDeepStrictEqual(view.args, context.args)) return result;
     return { block: true, reason: "Native callback changed checked arguments" };
   };
   let before = async function (context, signal) {
     config.scope?.checkExecution();
-    producer?.claim(context);
+    const raw = producer?.claim(context);
     const toolName = identifier(context.toolCall.name, "tool name");
-    const rewrite = inputRoute && matchesTool(inputRoute.event_tools, toolName) &&
-      matchesTool(inputRoute.step_tools, toolName);
+    const rewrite = inputRoute && selected(inputRoute, toolName);
     const postPermission = rewrite && inputRoute.post_permission === true;
+    const approval = askRoutes.some(hook => selected(hook, toolName));
     const unsupportedHandoff = postPermission && !isBoundBuiltin(session, context, toolName);
     const earlyRewrite = rewrite && !postPermission;
-    let original = earlyRewrite ? undefined : await nativeBefore(context, signal, postPermission);
+    const call = identifier(context.toolCall.id, "tool call id");
+    const sessionId = identifier(session.sessionManager.getSessionId(), "session id");
+    const args = approval ? structuredClone(context.args) : undefined;
+    const approvedExecute = approval && session._toolRegistry?.get(toolName)?.execute;
+    const checkApproval = () => {
+      signal?.throwIfAborted();
+      config.scope.checkExecution();
+      if (toolName !== "bash" || !isBoundBuiltin(session, context, toolName) ||
+          approvedExecute !== session._toolRegistry.get(toolName)?.execute ||
+          context.toolCall.id !== call || context.toolCall.name !== toolName ||
+          (context.assistantMessage && !context.assistantMessage.content.includes(context.toolCall)) ||
+          session.sessionManager.getSessionId() !== sessionId ||
+          session.extensionRunner.createContext().cwd !== cwd || realpathSync(cwd) !== cwd ||
+          !isDeepStrictEqual(args, context.args) || !isDeepStrictEqual(args, context.toolCall.arguments))
+        throw new Error("Pi approval snapshot changed or the tool is not the built-in Bash");
+    };
+    let wireInput;
+    if (approval) {
+      checkApproval();
+      wireInput = scope.approvalInput(raw, args);
+    }
+    let original = earlyRewrite ? undefined : await nativeBefore(context, signal, postPermission || approval);
     if (original?.block) return original;
     if (unsupportedHandoff)
       return { block: true, reason: "AW execution handoff requires a bound Pi built-in tool" };
-    const call = identifier(context.toolCall.id, "tool call id");
-    const identity = {
-      invocation_id: scope ? call : randomUUID(),
-      session_id: identifier(
-        session.sessionManager.getSessionId(),
-        "session id",
-      ),
-      tool_call: {
-        id: call,
-        name: toolName,
-        input: JSON.parse(JSON.stringify(context.args)),
-      },
-    };
+    if (context.toolCall.id !== call || context.toolCall.name !== toolName)
+      throw new Error("Pi tool identity changed during preparation");
     if (active.has(call))
       throw new Error("Duplicate in-flight Pi tool call id");
     if (active.size >= (config.scope?.invocationLimit ?? 512))
       throw new Error("AW Pi in-flight tool capacity exceeded");
-    if (config.scope)
-      await config.scope.register(identity.invocation_id, identity.tool_call.name, identity.tool_call.input);
+    // A selected event must submit its complete ordered step list to the Service.
+    const enforceBefore = beforeRoutes.some(hook => !hook.shadow?.only && selected(hook, toolName));
+    const checkBefore = enforceBefore || observes(beforeRoutes, toolName);
+    const checkAfter = afterRoutes.some(hook => !hook.shadow?.only && selected(hook, toolName)) ||
+      observes(afterRoutes, toolName);
+    if (!checkBefore && !checkAfter) {
+      if (scope) await scope.validate();
+      active.set(call, { object: context.toolCall, name: toolName });
+      return original;
+    }
+    let encoded;
+    try { encoded = JSON.stringify(wireInput ?? context.args); }
+    catch { /* Unsupported native arguments cannot enter the invocation ledger. */ }
+    const oversized = async () => {
+      signal?.throwIfAborted();
+      if (observes(beforeRoutes, toolName) || observes(afterRoutes, toolName))
+        process.stderr.write("AW shadow evaluation skipped: unrepresentable Pi arguments\n");
+      if (enforceBefore) return { block: true, reason: "AW could not encode bounded tool arguments" };
+      if (scope) {
+        await scope.validate();
+        scope.checkExecution();
+      }
+      signal?.throwIfAborted();
+      active.set(call, { object: context.toolCall, name: toolName, checkAfter });
+      return original;
+    };
+    if (!encoded || Buffer.byteLength(encoded) > 1024 * 1024) return oversized();
+    const identity = {
+      invocation_id: scope ? call : randomUUID(),
+      session_id: sessionId,
+      tool_call: { id: call, name: toolName, input: wireInput ?? JSON.parse(encoded) },
+    };
+    if (scope) {
+      try {
+        await scope.register(identity.invocation_id, toolName, identity.tool_call.input);
+      } catch (error) {
+        if (error instanceof NativeInputLimit) return oversized();
+        throw error;
+      }
+    }
     const denied = await evaluate(
-      beforeRoutes,
-      { ...identity, event: "tool.before" },
+      checkBefore ? beforeRoutes : [],
+      { ...identity, event: "tool.before", ...(approval && { raw_input_json: raw, cwd }) },
       signal,
       rewrite,
+      approval ? checkApproval : undefined,
     );
     if (denied?.block) {
       if (config.scope) await config.scope.finish(identity.invocation_id);
       return denied;
     }
+    if (approval) {
+      await config.scope.validate();
+      checkApproval();
+    }
     if (denied?.input) {
       for (const key of Object.keys(context.args)) delete context.args[key];
       Object.defineProperties(context.args, Object.getOwnPropertyDescriptors(structuredClone(denied.input)));
-      identity.tool_call.input = denied.input;
+      identity.tool_call.input = denied.wireInput ?? denied.input;
     }
     if (earlyRewrite) {
       original = await nativeBefore(context, signal, true);
@@ -309,67 +374,79 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
         return original;
       }
     }
-    if (config.scope) await config.scope.validate();
-    active.set(call, { identity, object: context.toolCall });
+    if (config.scope && !approval) await config.scope.validate();
+    active.set(call, { identity, object: context.toolCall, name: toolName, checkAfter });
     return original;
   };
   let after = async function (context, signal) {
     config.scope?.checkExecution();
     const entry = active.get(context.toolCall.id);
     const identity = entry?.identity;
-    if (config.scope && entry?.object !== context.toolCall)
+    if (scope && (!entry || entry.object !== context.toolCall || entry.name !== context.toolCall.name))
       throw new Error("AW rejected a stale Pi completion object");
-    if (!identity && config.scope) {
-      config.scope.failed = true;
-      agent.abort();
-      throw new Error("AW managed completion lacks preparation identity");
-    }
-    if (!identity) {
-      process.stderr.write(
-        "AW tool.after skipped: completed call lacks preparation identity\n",
-      );
-      if (strict) throw new WithheldResult();
+    if (!entry) {
+      process.stderr.write("AW tool.after skipped: completed call lacks preparation identity\n");
+      if (protectsTool(context.toolCall.name))
+        throw new WithheldResult();
       return await previousAfter?.call(agent, context, signal);
     }
-    let original;
-    try { original = await previousAfter?.call(agent, context, signal); }
-    catch (error) {
-      if (strict) throw new Error("AW native after callback failed; result withheld by policy");
-      throw error;
-    }
-    const result = { ...context.result };
-    for (const key of ["content", "details", "usage", "terminate"]) {
-      result[key] = original?.[key] ?? result[key];
-    }
-    // Pi drops stale structured output when a native callback replaces content.
-    const structuredContent = original?.structuredContent ??
-      (original?.content ? undefined : result.structuredContent);
-    if (structuredContent === undefined) delete result.structuredContent;
-    else result.structuredContent = structuredContent;
-    const isError = original?.isError ?? context.isError;
-    const response = { ...result, isError };
-    let checked;
     try {
-      if (strict) {
+      let original;
+      try { original = await previousAfter?.call(agent, context, signal); }
+      catch (error) {
+        if (signal?.aborted) throw error;
+        if (protectsTool(entry.name))
+          throw new WithheldResult();
+        if (!scope) throw error;
+        throw new NativeCallbackFailure("Native post-tool callback failed", { cause: error });
+      }
+      if (!entry.checkAfter) return original;
+      if (!identity) {
+        process.stderr.write("AW tool.after skipped: could not encode bounded tool arguments\n");
+        if (protectsTool(entry.name))
+          throw new WithheldResult();
+        return original;
+      }
+      return await complete(context, signal, identity, original);
+    } finally {
+      if (scope && identity) await scope.finish(identity.invocation_id);
+      active.delete(context.toolCall.id);
+    }
+  };
+  const complete = async (context, signal, identity, original) => {
+    let result, response, checked;
+    try {
+      result = { ...context.result };
+      for (const key of ["content", "details", "usage", "terminate"]) {
+        result[key] = original?.[key] ?? result[key];
+      }
+      // Pi drops stale structured output when a native callback replaces content.
+      const structuredContent = original?.structuredContent ??
+        (original?.content ? undefined : result.structuredContent);
+      if (structuredContent === undefined) delete result.structuredContent;
+      else result.structuredContent = structuredContent;
+      const isError = original?.isError ?? context.isError;
+      response = { ...result, isError };
+      if (afterRoutes.some(hook => hook.on_error === "withhold_result" && selected(hook, identity.tool_call.name))) {
         // Reject uncloneable native results and deliver only the JSON fields
         // visible to the Provider, including when the check returns no override.
-        try { checked = JSON.parse(JSON.stringify(structuredClone(response))); }
-        catch { throw new Error("AW could not snapshot tool result; result withheld by policy"); }
+        checked = JSON.parse(JSON.stringify(structuredClone(response)));
       }
-      const directive = await evaluate(
-        afterRoutes,
-        { ...identity, event: "tool.after", tool_response: checked ?? response },
-        signal,
-      );
-      // Pi's native error path discards the entire unchecked result envelope.
-      if (directive?.withhold) throw new WithheldResult();
-      if (directive?.replacement) {
-        checked = directive.replacement;
-        if (!directive.paired) delete checked.structuredContent;
-      }
-    } finally {
-      if (config.scope) await config.scope.finish(identity.invocation_id);
-      active.delete(context.toolCall.id);
+    } catch {
+      process.stderr.write("AW tool.after could not snapshot the native result\n");
+      if (protectsTool(identity.tool_call.name)) throw new WithheldResult();
+      return original;
+    }
+    const directive = await evaluate(
+      afterRoutes,
+      { ...identity, event: "tool.after", tool_response: checked ?? response },
+      signal,
+    );
+    // Pi's native error path discards the entire unchecked result envelope.
+    if (directive?.withhold) throw new WithheldResult();
+    if (directive?.replacement) {
+      checked = directive.replacement;
+      if (!directive.paired) delete checked.structuredContent;
     }
     if (checked) {
       if (events) {
@@ -387,6 +464,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
     const guarded = (callback) => async (context, signal) => {
       try { return await callback(context, signal); }
       catch (error) {
+        if (error instanceof NativeCallbackFailure) throw error.cause;
         if (!(error instanceof WithheldResult)) { config.scope.failed = true; agent.abort(); }
         throw error;
       }
@@ -397,7 +475,10 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
   let managed = true;
   const gateResults = strict || (config.replacement_step != null && typeof previousEvents === "function");
   const events = gateResults ? async function (event) {
-    if (managed && strict && event.type === "tool_execution_update") return;
+    if (managed && event.type === "tool_execution_update") {
+      const name = active.get(event.toolCallId)?.name ?? event.toolName;
+      if (afterRoutes.some(hook => protects(hook) && (!name || selected(hook, name)))) return;
+    }
     if (managed && event.type === "tool_execution_end") {
       const result = checkedResults.get(event.toolCallId);
       checkedResults.delete(event.toolCallId);
@@ -452,7 +533,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
         if (Object.keys(directive).length)
           throw new Error("Lifecycle observation returned a directive");
       } catch (error) {
-        process.stderr.write(`AW ${event}/${hook.step} failed: ${error.message}\n`);
+        process.stderr.write(`AW ${event}/${hook.step} failed; cause=${callbackFailure(error)}\n`);
       }
     }
   }
@@ -498,7 +579,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
           catch (error) {
             scope.checkExecution();
             if (signal.aborted) throw new Error("AW input check cancelled");
-            process.stderr.write(`AW input.submit/${hook.step} failed: ${error.message}; on_error=${hook.on_error}\n`);
+            process.stderr.write(`AW input.submit/${hook.step} failed; cause=${callbackFailure(error)}; on_error=${hook.on_error}\n`);
             if (hook.on_error === "block") throw new Error("AW input check failed; submission blocked");
             continue;
           }
@@ -545,6 +626,7 @@ export function installSessionBridge(session, cwd, scope = null, policy = config
     },
   };
 }
+class NativeCallbackFailure extends Error {}
 class WithheldResult extends Error {
   constructor() { super("AW post-tool check failed; result withheld by policy"); }
 }

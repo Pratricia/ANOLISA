@@ -144,6 +144,18 @@ const PROFILES: &[ProfileDefinition] = &[
         build: openclaw_exec_approvals,
     },
     ProfileDefinition {
+        name: "agentscope-factory-approvals",
+        build: agentscope_approvals,
+    },
+    ProfileDefinition {
+        name: "qwenpaw-tool-approvals",
+        build: || DeploymentProfile {
+            capabilities: super::adapters::qwenpaw::approval_capabilities(),
+            requires_service: true,
+            session_start_hint: false,
+        },
+    },
+    ProfileDefinition {
         name: "codex-gateway-hooks",
         build: || DeploymentProfile {
             capabilities: codex_gateway_sdk(),
@@ -203,19 +215,11 @@ const PROFILES: &[ProfileDefinition] = &[
     },
     ProfileDefinition {
         name: "pi-worker-hooks",
-        build: || {
-            // The ceiling includes strict output; an installed release outside the
-            // verified range registers without it and the Service rejects that policy.
-            let mut capabilities = catalog::PI.capabilities("worker-hooks/v1", "sdk");
-            capabilities
-                .failure_actions
-                .insert("tool.after".into(), vec!["withhold_result".into()]);
-            DeploymentProfile {
-                capabilities,
-                requires_service: true,
-                session_start_hint: false,
-            }
-        },
+        build: || pi_worker(false),
+    },
+    ProfileDefinition {
+        name: "pi-worker-approvals",
+        build: || pi_worker(true),
     },
 ];
 
@@ -274,6 +278,52 @@ pub(crate) fn openclaw_exec_approvals() -> DeploymentProfile {
         .entry("tool.before".into())
         .or_default()
         .push("ask".into());
+    DeploymentProfile {
+        capabilities,
+        requires_service: true,
+        session_start_hint: false,
+    }
+}
+
+pub(crate) const PI_APPROVAL_VERSION: &str = "worker-approvals/v1";
+
+fn pi_worker(interactive: bool) -> DeploymentProfile {
+    let version = if interactive {
+        PI_APPROVAL_VERSION
+    } else {
+        "worker-hooks/v1"
+    };
+    let mut capabilities = catalog::PI.capabilities(version, "sdk");
+    capabilities
+        .failure_actions
+        .insert("tool.after".into(), vec!["withhold_result".into()]);
+    if interactive {
+        capabilities
+            .events
+            .entry("tool.before".into())
+            .or_default()
+            .push("ask".into());
+    }
+    DeploymentProfile {
+        capabilities,
+        requires_service: true,
+        session_start_hint: false,
+    }
+}
+
+pub(crate) const AGENTSCOPE_APPROVAL_VERSION: &str = "factory-approvals/2.0.6";
+
+pub(crate) fn agentscope_approvals() -> DeploymentProfile {
+    let mut capabilities = catalog::AGENTSCOPE.capabilities(AGENTSCOPE_APPROVAL_VERSION, "factory");
+    capabilities.events = ["permission.request", "tool.before"]
+        .into_iter()
+        .map(|event| {
+            (
+                event.into(),
+                vec!["observe".into(), "block".into(), "ask".into()],
+            )
+        })
+        .collect();
     DeploymentProfile {
         capabilities,
         requires_service: true,
@@ -451,6 +501,12 @@ mod tests {
                 assert_eq!(enabled.events["tool.before"], ["observe", "block", "ask"]);
                 assert!(!enabled.post_permission);
                 assert!(profile(name, true).unwrap().requires_service);
+            } else if matches!(
+                name,
+                "agentscope-factory-approvals" | "qwenpaw-tool-approvals"
+            ) {
+                assert_eq!(enabled.events.len(), 2);
+                assert!(!enabled.post_permission);
             } else {
                 assert_eq!(enabled.events["input.submit"], ["observe", "block"]);
             }

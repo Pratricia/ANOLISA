@@ -106,10 +106,16 @@ The OpenClaw plugin requires OpenClaw >= 2026.2.13, the first release whose conf
 | `ws-ckpt config [-g \| -w <workspace>] [--enable-auto-cleanup] [--auto-cleanup-keep <N\|Nd>]` | View/edit configuration |
 | `ws-ckpt plugin install --runtime openclaw\|hermes` | Install runtime plugin |
 | `ws-ckpt plugin uninstall --runtime openclaw\|hermes` | Uninstall runtime plugin |
-| `ws-ckpt recover [-w <workspace> \| --all] [--force]` | Restore a plain directory or an interrupted initialization backup |
+| `ws-ckpt recover (-w <workspace> \| --all) [--force]` | Restore a plain directory or an interrupted initialization backup |
 | `ws-ckpt unregister -w <workspace> [--force]` | Remove a registration only when its live subvolume is missing; restore no data |
 | `ws-ckpt reload` | Reload daemon configuration |
 | `ws-ckpt daemon [--mount-path ...] [--socket ...] [--log-level ...]` | Start the daemon process |
+
+From the workspace root, `ws-ckpt diff -w . -f snap-001` compares the snapshot
+with the current files. From an immediate child directory, use `-w ..` for the
+same workspace. Both selectors use the CLI process's physical working directory.
+For a guarded check, pass the exact registered path, including any final workspace
+symlink, to `ws-ckpt rollback --guarded --json --check -w <registered_path>`.
 
 New checkpoint IDs must not contain control characters (such as newline or tab).
 Existing snapshots with those IDs remain available for deletion, rollback and diff.
@@ -480,6 +486,8 @@ removing the manifest starts a fresh selection and is not a recovery procedure.
   "workspace": "/home/user/projects/my-project"
 }
 ```
+
+When OpenClaw or Hermes synchronizes the `cronSchedules` setting, it manages entries that use the generated snapshot ID, message, and cron metadata. You can keep a separate nightly checkpoint for the same workspace by giving that job its own snapshot ID or message.
 
 ### Hermes Plugin Configuration
 

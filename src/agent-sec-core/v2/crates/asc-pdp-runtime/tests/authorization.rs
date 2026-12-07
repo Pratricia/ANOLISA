@@ -204,9 +204,8 @@ fn selected_fragments_drive_sandbox_decisions_without_losing_path_or_subject() {
         forbid(principal is SecCore::Subject, action == SecCore::Action::"file.write", resource is SecCore::File)
         when { principal has agentType && principal.agentType == "qoder" }
         when { resource.path == "/work/reports" || resource.path like "/work/reports/*" }
-        when { context.input.operation == SecCore::WriteOperation::"write" ||
-               context.input.operation == SecCore::WriteOperation::"delete" ||
-               context.input.operation == SecCore::WriteOperation::"rename" };
+        when { [SecCore::WriteOperation::"rename", SecCore::WriteOperation::"write",
+                SecCore::WriteOperation::"delete"].contains(context.input.operation) };
         forbid(principal is SecCore::Subject, action == SecCore::Action::"file.write", resource is SecCore::File)
         when { (context.input.operation == SecCore::WriteOperation::"write" && resource.path == "/work/A") ||
                (context.input.operation == SecCore::WriteOperation::"delete" && resource.path == "/work/B") };
@@ -240,6 +239,7 @@ fn selected_fragments_drive_sandbox_decisions_without_losing_path_or_subject() {
     };
     assert_eq!(branches.len(), 1);
     assert_eq!(branches[0].operation, "write");
+    assert_eq!(branches[0].set_index, Some(1));
     assert!(cedar.contains("qoder") && cedar.contains("/work/reports"));
     assert!(!cedar.contains(r#""delete""#) && !cedar.contains(r#""rename""#));
     assert!(matches!(choice("policy5"), SelectedStatement::Unrelated));
@@ -1201,4 +1201,46 @@ fn decision_ttl_is_fixed_and_overflow_fails() {
     let decision = runtime.evaluate(&request(), 100).unwrap();
     assert_eq!(decision.expires_at, 160);
     assert!(runtime.evaluate(&request(), u64::MAX).is_err());
+}
+
+#[test]
+fn control_characters_in_paths_and_programs_authorize_without_json_escape_errors() {
+    let runtime = PdpRuntime::from_policy_set(snapshot(
+        r#"
+permit(principal, action == SecCore::Action::"process.spawn", resource)
+when { resource.program like "/work/*" };
+"#,
+    ))
+    .unwrap();
+    for ch in ['\u{001b}', '\u{0008}', '\u{000c}'] {
+        let mut input = request();
+        let program = format!("/work/tool-{ch}");
+        let path = format!("/work/data-{ch}");
+        input.resource.id.clone_from(&program);
+        input.context.launch.program.clone_from(&program);
+        input.context.launch.resolved_program.clone_from(&program);
+        input.context.launch.cwd.clone_from(&path);
+        input.context.requested_permissions.filesystem.rules = vec![
+            FilesystemRule {
+                effect: RuleEffect::Allow,
+                path: program.clone(),
+                rights: vec![FileRight::Read],
+                excluded_paths: vec![],
+            },
+            FilesystemRule {
+                effect: RuleEffect::Allow,
+                path,
+                rights: vec![FileRight::Read, FileRight::Write],
+                excluded_paths: vec![],
+            },
+        ];
+        let decision = runtime.evaluate(&input, 100).unwrap();
+        assert_eq!(
+            decision.verdict,
+            DecisionVerdict::Allow,
+            "char U+{:04X}: {}",
+            u32::from(ch),
+            decision.reason
+        );
+    }
 }

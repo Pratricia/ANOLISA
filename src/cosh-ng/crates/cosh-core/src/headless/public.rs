@@ -73,19 +73,23 @@ pub(crate) async fn run(args: &CliArgs) -> i32 {
     let started = tokio::time::Instant::now();
     let mut cancellation = Cancellation::default();
     let mut stream_writable = true;
-    let timeout = validate_args(args).and_then(|()| {
+    let deadline = validate_args(args).and_then(|()| {
         parse_timeout(
             args.timeout.as_deref(),
             args.file_tools == Some(PublicFileTools::Write) || args.exec == Some(PublicExec::Host),
         )
+        .and_then(|timeout| {
+            started
+                .checked_add(timeout)
+                .ok_or_else(|| "timeout exceeds the supported deadline range".to_string())
+        })
     });
-    let timeout = match timeout {
-        Ok(timeout) => timeout,
+    let deadline = match deadline {
+        Ok(deadline) => deadline,
         Err(error) => {
             return emit_failure(output, "invalid_input", &error, 2, &mut cancellation).await
         }
     };
-    let deadline = started + timeout;
     let mut mcp_sessions = SelectedMcpSessions::default();
     let result = match Cancellation::register() {
         Ok(registered) => {
@@ -211,7 +215,17 @@ async fn run_task(
     if args.exec == Some(PublicExec::Host) {
         tools.register(Box::new(crate::tool::shell::RunCommandTool));
     }
-    let mut public_runtime = PublicHeadlessRuntime::new(public_policies);
+    let mut public_runtime = PublicHeadlessRuntime::new(public_policies, args.max_tool_calls);
+    if args.retain_command_output {
+        if !public_runtime.allows_task_result_read() {
+            return Err(Failure::new(
+                "execution_forbidden",
+                "deployment policy forbids reading retained command output",
+                1,
+            ));
+        }
+        public_runtime.enable_command_output_retention();
+    }
     if args.output == Some(PublicOutput::Jsonl) {
         public_runtime = public_runtime.with_progress(stream::Progress::new(deadline));
     }
@@ -260,6 +274,10 @@ async fn run_task(
         }
         public_runtime.enable_mcp();
     }
+    let enable_task_results = public_runtime.allows_task_result_read()
+        && (args.retain_command_output
+            || !args.mcp.is_empty()
+            || (config.session.compaction.enabled && !tools.names().is_empty()));
     let snapshot = RuntimeSnapshot::bootstrap(
         RuntimeGeneration::healthy(0, "public-headless-v1"),
         Arc::new(tools),
@@ -276,6 +294,9 @@ async fn run_task(
         public_runtime,
         audit_settings,
     );
+    if enable_task_results {
+        engine.compaction.enable_task_results();
+    }
     engine.extra_params = extra_params;
     let mut reader = BufReader::new(&b""[..]).lines();
     let mut protocol_sink = std::io::sink();
@@ -458,10 +479,8 @@ fn parse_timeout(value: Option<&str>, writes_files: bool) -> Result<Duration, St
         .parse::<u64>()
         .ok()
         .and_then(|amount| amount.checked_mul(multiplier))
-        .filter(|seconds| (1..=1800).contains(seconds))
-        .ok_or_else(|| {
-            "timeout must be a positive number of seconds or minutes, up to 30m".to_string()
-        })?;
+        .filter(|seconds| *seconds > 0)
+        .ok_or_else(|| "timeout must be a positive number of seconds or minutes".to_string())?;
     Ok(Duration::from_secs(amount))
 }
 
