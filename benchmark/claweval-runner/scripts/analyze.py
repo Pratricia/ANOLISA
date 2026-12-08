@@ -39,7 +39,7 @@ Usage:
 """
 
 import argparse
-import glob
+import hashlib
 import json
 import os
 import sys
@@ -47,6 +47,7 @@ from pathlib import Path
 
 from report_formatting import (
     build_table as build_summary_table,
+    classification_error,
     extract_failure_info as extract_failure_info,
     extract_trial_hash as extract_trial_hash,
     fmt as fmt,
@@ -56,7 +57,7 @@ from report_formatting import (
 
 try:
     import yaml
-    from report_evidence import load_grading_result, load_task_info
+    from report_evidence import index_report_tasks, load_grading_result, load_task_info
 except ImportError:
     print("Error: pyyaml is required. Install with: pip install pyyaml", file=sys.stderr)
     sys.exit(1)
@@ -229,7 +230,7 @@ def resolve_task_id(trace_filename: str) -> str:
 def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
                      judge_api_key: str, judge_base_url: str, judge_model_id: str):
     """Generate per-trial JSON reports. Returns count of processed files."""
-    trace_files = sorted(glob.glob(os.path.join(trace_dir, "*.jsonl")))
+    trace_files = sorted(Path(trace_dir).glob("*.jsonl"))
     if not trace_files:
         print(f"No .jsonl trace files found in: {trace_dir}", file=sys.stderr)
         return 0
@@ -240,11 +241,35 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
     fail_count = 0
     error_count = 0
 
+    task_info_by_id = index_report_tasks(tasks_dir, {resolve_task_id(os.path.basename(p)) for p in trace_files})
     for i, trace_path in enumerate(trace_files, 1):
         trace_filename = os.path.basename(trace_path)
         task_id = resolve_task_id(trace_filename)
-        task_info = load_task_info(task_id, tasks_dir)
+        task_info = load_task_info(task_id, tasks_dir, selected=task_info_by_id)
         grading, trace_end = load_grading_result(trace_path)
+
+        # Regrading rewrites a trace in place. Only the inputs used to build
+        # this report, including the judge selection, authorize cache reuse.
+        evidence = [task_info, grading, trace_end, judge_base_url, judge_model_id]
+        cache_key = hashlib.sha256(
+            json.dumps(evidence, sort_keys=True).encode()
+        ).hexdigest()
+        out_path = Path(report_dir) / trace_path.with_suffix(".json").name
+        if out_path.is_file():
+            try:
+                cached = json.loads(out_path.read_text(encoding="utf-8"))
+            except (ValueError, UnicodeError):
+                cached = None
+            if isinstance(cached, dict) and cached.get("trace_file") == trace_filename:
+                classification = cached.get("failure_classification", {})
+                if (
+                    cached.get("evidence_sha256") == cache_key
+                    and isinstance(classification, dict)
+                    and not str(classification.get("key_reason_zh", "")).startswith(
+                        "LLM error:"
+                    )
+                ):
+                    continue
 
         scores = grading.get("scores", {}) if grading else {}
         passed = grading.get("passed", False) if grading else False
@@ -253,6 +278,7 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
 
         report = {
             "trace_file": trace_filename,
+            "evidence_sha256": cache_key,
             "task_id": task_id,
             "task_name": task_info.get("task_name", ""),
             "trial_id": trial_id,
@@ -278,8 +304,7 @@ def generate_reports(trace_dir: str, tasks_dir: str, report_dir: str,
             )
             report["failure_classification"] = classification
 
-        out_path = os.path.join(report_dir, trace_filename.replace(".jsonl", ".json"))
-        with open(out_path, "w") as f:
+        with out_path.open("w", encoding="utf-8") as f:
             json.dump(report, f, indent=2, ensure_ascii=False)
 
         if report["status"] == "succ":
@@ -307,6 +332,8 @@ def load_reports(report_dir: str) -> dict:
         try:
             with open(rp) as f:
                 report = json.load(f)
+            if not isinstance(report, dict):
+                continue
             trace_file = report.get("trace_file", "")
             if trace_file:
                 reports[trace_file] = report
@@ -339,14 +366,17 @@ def build_structured_data(data: list, reports: dict, trace_name: str) -> dict:
     for task in sorted_data:
         task_entry = {
             "task_id": task["task_id"],
-            "task_name": task["task_name"],
-            "difficulty": task["difficulty"],
+            "task_name": task.get("task_name", ""),
+            "difficulty": task.get("difficulty", ""),
             "avg_score": task.get("avg_score"),
             "pass_at_1": task.get("pass_at_1"),
             "pass_hat_k": task.get("pass_hat_k"),
             "overall_passed": task.get("avg_passed"),
             "trials": [],
         }
+
+        if task.get("error"):
+            task_entry["error"] = task["error"]
 
         for trial in task.get("trials", []):
             trace_field = trial.get("trace", "")
@@ -370,13 +400,12 @@ def build_structured_data(data: list, reports: dict, trace_name: str) -> dict:
                 "passed": trial.get("passed"),
             }
 
-            if report and report.get("status") != "succ":
+            if report and (error := classification_error(report)):
+                trial_entry["classification_error"] = error
+            elif report and report.get("status") != "succ":
                 fc = report.get("failure_classification", {})
                 cat = fc.get("category", "")
                 reason = fc.get("key_reason_zh", "")
-                # Replace commas for consistency
-                if reason:
-                    reason = reason.replace(",", ";").replace("，", "；")
                 if cat:
                     trial_entry["failure_category"] = cat
                     failure_dist[cat] = failure_dist.get(cat, 0) + 1
@@ -478,31 +507,20 @@ Examples:
     trace_name = os.path.basename(os.path.normpath(trace_dir))
     output_dir = os.path.join(output_base, trace_name)
 
-    # Step 1: Check for existing reports in output_base (from previous runs)
-    skip_generation = False
-    existing_runs = [d for d in Path(output_base).iterdir() if d.is_dir()] if Path(output_base).is_dir() else []
-    if existing_runs:
-        latest_run = max(existing_runs, key=lambda d: d.stat().st_mtime)
-        existing_reports = list((latest_run / "reports").glob("*.json"))
-        if len(existing_reports) > 0:
-            report_dir = str(latest_run / "reports")
-            skip_generation = True
-            print(f"Found {len(existing_reports)} existing reports, skipping generation.", file=sys.stderr)
-
-    if not skip_generation:
-        report_dir = os.path.join(output_dir, "reports")
-        os.makedirs(report_dir, exist_ok=True)
-        print(f"Step 1: Generating trial reports...", file=sys.stderr)
+    report_dir = Path(output_dir) / "reports"
+    report_dir.mkdir(parents=True, exist_ok=True)
+    if any(Path(trace_dir).glob("*.jsonl")):
         generate_reports(
-            trace_dir=trace_dir,
-            tasks_dir=settings["tasks_dir"],
-            report_dir=report_dir,
-            judge_api_key=settings["judge_api_key"],
-            judge_base_url=settings["judge_base_url"],
-            judge_model_id=settings["judge_model_id"],
+            trace_dir,
+            settings["tasks_dir"],
+            str(report_dir),
+            settings["judge_api_key"],
+            settings["judge_base_url"],
+            settings["judge_model_id"],
         )
-    else:
-        os.makedirs(output_dir, exist_ok=True)
+    elif any(report_dir.glob("*.json")):
+        # Archived batches can retain their own reports after removing raw traces.
+        print("Found existing reports, skipping generation.", file=sys.stderr)
 
     # Step 2: Load batch results
     batch_results_path = os.path.join(trace_dir, "batch_results.json")

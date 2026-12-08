@@ -85,6 +85,7 @@ export interface InstanceOptions {
 export class AwError extends Error {
   readonly code: string;
   readonly unavailable: boolean;
+  readonly requestSent: boolean;
 }
 export class Instance {
   constructor(options: InstanceOptions);
@@ -97,6 +98,8 @@ export class Instance {
   connect(): Promise<boolean>;
   /** Enable one bounded reconnect attempt at a time; known policy errors stop the loop. */
   start(): void;
+  /** Reconcile pending uncertain child Task releases independently of active siblings. */
+  retryRelease(): Promise<void>;
   stop(): Promise<void>;
   task(options?: {
     signal?: AbortSignal;
@@ -104,6 +107,7 @@ export class Instance {
     environment?: Record<string, string>;
     deferAcknowledgement?: boolean;
   }): Promise<Task>;
+  closeAttached(): Promise<void>;
   close(): Promise<void>;
 }
 export class Task {
@@ -195,9 +199,21 @@ export class Admission {
         events: Record<string, never>;
         hooks: Pick<Hook, "event" | "budget_ms">[];
       };
+  /** Current Task is acknowledged, live and belongs to the active registration. */
+  readonly attached: boolean;
+  /** Deployment error that degraded this side attachment to unknown policy. */
+  readonly diagnostic?: unknown;
+  /**
+   * Guard missing routes locally. Cancellation and closure reject; deployment
+   * errors are reported once, stay on `diagnostic` and return undefined.
+   */
+  prepareAttached(signal?: AbortSignal): Promise<Routes | undefined>;
   prepare(signal?: AbortSignal): Promise<void>;
   emit: Task["emit"];
   invoke: Task["invoke"];
   cancel(): void;
+  closeAttached(): Promise<void>;
   close(): Promise<void>;
 }
+/** Whether a side attachment degrades on this AW fault; reports it once. */
+export function degradesAttachment(instance: Instance, error: unknown): boolean;

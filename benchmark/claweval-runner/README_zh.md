@@ -56,6 +56,16 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 
 搭建完成后,给每条命令都加上 `uv run` 前缀(如 `uv run ce-runner --help`、`uv run pytest`、`uv run python scripts/list_tasks.py`)。`ce-runner` 与 `claw-eval` 作为 console script 暴露在 venv 内,由 `uv run` 自动解析。
 
+### 不启动网关，单独运行单元测试
+
+在 `benchmark/claweval-runner` 目录中，下面的任务清单测试只读取临时任务文件，不需要 Docker、模型或 OpenClaw 网关：
+
+```bash
+uv run pytest --noconftest -q tests/test_task_metadata_comments.py
+```
+
+如果只指定测试文件而不加 `--noconftest`，pytest 仍会加载 runner 的会话级 fixture。测试结束时，它会清理 ClawEval 服务和配置，并尝试重启网关。此选项仅适用于不依赖这些 fixture 的测试；集成测试请在专用评测环境中保留 fixture，不要指向共享网关。
+
 ## 模型配置
 
 ```bash
@@ -99,6 +109,9 @@ ce-runner 支持三种任务前缀,对应不同执行模式:
 | M | 多模态 | 首轮 HTTP API(图片/视频附件)+ sandbox 容器 |
 | C | 用户 Agent | 多轮 agent ↔ UserAgent 对话循环 |
 
+后续轮次沿用上一轮实际返回的 OpenClaw 会话。图片提示通过 HTTP 打开由网关分配
+ID 的会话时也遵循这一规则。后续轮次的会话记录缺失时，运行器会报告失败。
+
 ### 关键选项
 
 | 选项 | 默认值 | 描述 |
@@ -128,6 +141,9 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 ├── batch_results.json     # 每次试验结果
 └── batch_summary.json     # 聚合汇总
 ```
+
+对于已转换的试次，`batch_results.json` 会保留 trace 中记录的输入、输出 token 数，
+包括实测的零值。重新评分失败时仍保留这些计数。较早的 trace 可能缺少这些字段。
 
 使用 `python -m ce_runner.grader_runner --trace TRACE --task-yaml TASK` 重新评分时，
 任务 YAML 的 `task_id` 必须与 trace 头部一致。两者不一致时会报告两个 ID 并保留原 trace。
@@ -235,12 +251,23 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 | `scripts/list_tasks.py` | 按前缀(T/M/C)和难度列出任务 |
 | `scripts/debug_task.py` | 单任务交互式调试,输出详细信息 |
 | `scripts/analyze.py` | 分析批量 trace 产物 |
-| `scripts/summarize_results.py` | 汇总多次运行的批量结果 |
+| `scripts/summarize_results.py` | 汇总批次结果。使用 `--config` 时，`defaults.trace_dir`（默认 `traces`）的相对路径以 YAML 文件所在目录为准。也可用 `--input` 直接指定结果文件。 |
 | `scripts/compare_session_trace_tokens.py` | 对比 session/trace 的 Token 总数，流式读取大型 JSONL 日志而不缓冲整个文件 |
 | `scripts/generate_trial_reports.py` | 生成每次试验的详细报告 |
-| `scripts/prompt_task.py` | 显示指定任务的 system prompt |
+| `scripts/prompt_task.py` | 向任务 Agent 发送提示词并打印回复 |
 | `scripts/check_api_key.py` | 测试 API key 连通性 |
 | `scripts/check_openclaw_env.py` | 检查 openclaw 环境(`--fix` 可清理) |
+
+例如，在 `benchmark/claweval-runner` 下运行以下命令，会向配置的模型实际发送一次请求。
+请使用评测专用网关：脚本要求 OpenClaw 网关已启动，会启动 Docker 沙箱、配置任务工具和
+模拟服务，并在发送提示词前重启网关。
+
+```bash
+uv run python scripts/prompt_task.py T001zh_email_triage --prompt "查看邮件列表"
+```
+
+如果只想查看任务定义，不希望启动服务或调用模型，请直接阅读
+`claw-eval/tasks/T001zh_email_triage/task.yaml`。
 
 离线 Token 对比会将包含无效计数的 trial 标为 `insufficient_evidence`，其余
 trial 仍会写入汇总和 CSV。提供的计数须为非负整数，支持整数字符串和显式零值。

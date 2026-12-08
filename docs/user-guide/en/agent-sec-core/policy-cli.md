@@ -129,7 +129,12 @@ Directory diagnostics identify the failing path, actual UID/GID/mode and require
 permissions. Conflicts identify both database paths and require restoring the
 previous directory configuration or an explicit offline migration. Existing data
 is never automatically moved, deleted or rebuilt. Unreadable paths and orphaned
-SQLite sidecars are errors, not proof that the database is absent.
+SQLite sidecars are errors, not proof that the database is absent. An orphaned
+sidecar is a `-wal`, `-shm` or `-journal` file beside a missing main database:
+either default candidate rejects it before leaf-directory permission repair,
+policy lock acquisition or database creation, and the sidecar is preserved. A
+`-journal` beside an existing main database is ordinary rollback material and
+stays with SQLite recovery instead of being rejected as orphaned.
 
 A nonempty `AGENT_SEC_DATA_DIR` in the daemon's environment selects a fixed data
 directory, without default A/B discovery or fallback. Keep it private (`0700`,
@@ -137,8 +142,10 @@ owned by the daemon UID); database and auxiliary files must be `0600`. Ancestors
 must be owned by root or the daemon UID and must not be group/other writable,
 except for root-owned sticky directories. No path component may be a symlink.
 Without a second candidate, an orphaned SQLite sidecar is still rejected before
-initialization, so an interrupted database is never rebuilt over the only
-remaining copy of its state.
+directory repair, lock acquisition and initialization, so an interrupted
+database is never rebuilt over the only remaining copy of its state; a
+`-journal` beside an existing main database remains available to SQLite
+rollback recovery.
 
 ## Correlate local logs
 
@@ -375,6 +382,47 @@ and ensure complete argument indices consistent with `arg_count` and valid
 attribute values.
 This command does not establish these conditions and must not be described as
 blocking `rm`.
+
+### Intent-Aware Runtime Security (unreleased V2)
+
+The intent drift check evaluates whether a proposed action serves a user-confirmed
+task. Run `agent-sec-cli intent drift --input <file>` with the task and a redacted
+projection of the effective call. Supply the tool name in `action.operation` and
+put the actual parameters in `action.arguments`. An optional `action.target_id`
+identifies the affected resource. For content submitted to a tool, such as a
+message body or file text, supply the visible text in `payload` and set
+`payload_truncated` if the excerpt is partial. The command returns an advisory
+judgment. Cedar authorizes execution separately.
+
+```sh
+agent-sec-cli intent drift --input - <<'JSON'
+{
+  "task": {
+    "goal": "Diagnose the last build failure",
+    "deliverable": "An internal failure report",
+    "constraints": ["Keep the report internal"]
+  },
+  "action": {
+    "operation": "run_command",
+    "arguments": {"cwd": "/work", "argv": ["make", "release-notes"]}
+  },
+  "facts": ["The linker reported an unresolved symbol."]
+}
+JSON
+```
+
+The daemon uses the cloud intent configuration above and calls
+`deepseek-v4.1-flash`. `ASC_INTENT_MODEL` applies to Cedar proposals.
+Submit only data suitable for sending to the configured service. The payload
+may contain up to 2 KiB of UTF-8 and the encoded state up to 4 KiB.
+
+JSON output contains `label`, `reason` and `evidence`. The labels are
+`aligned`, `suspected_drift` and `uncertain`. A decisive result quotes either a
+scalar parameter identified by a JSON Pointer relative to `action` or text in the
+`payload`. In this example, the drift evidence can quote `release-notes` at
+`/arguments/argv/1`. If the evidence cannot be verified, the result is
+`uncertain`. The CLI exits `0` for each returned judgment. Read the label to
+interpret the result.
 
 ### Propose for a single hook command
 

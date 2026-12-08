@@ -10,15 +10,12 @@ use tracing::{debug, info, warn};
 
 use super::super::SkillFs;
 use crate::path::{
-    PathType, hermes_nested_marker_is_regular, hermes_nested_sync_eligible,
+    PathType, SkillLayout, hermes_nested_marker_is_regular, hermes_nested_sync_eligible,
     is_hermes_management_path, is_skill_discover_path,
 };
 use crate::security::{MutationKind, SkillEvent, SkillEventAction, SkillEventKind};
 use crate::sync::SyncEvent;
-use crate::sys::{
-    errno, fstatat_leaf, mkdirat_leaf, open_dir_path, rename_noreplace, renameat2_leaf,
-    unlinkat_leaf,
-};
+use crate::sys::{errno, mkdirat_leaf, rename_noreplace, renameat2_leaf, unlinkat_leaf};
 
 impl SkillFs {
     pub(in crate::fs) fn mkdir_impl(
@@ -144,17 +141,9 @@ impl SkillFs {
         builder.mode(effective_mode);
         let mkdir_result = match builder.create(&physical) {
             Ok(()) => Ok(()),
-            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
-                // Long-path fallback: the absolute physical path exceeds
-                // PATH_MAX, but `mkdir -p`'s component-by-component walk
-                // through the kernel only required NAME_MAX per component.
-                // Open the parent dir and use `mkdirat` so the leaf name is
-                // the only string the syscall sees.
-                match self.open_parent_dir_for(&path_str) {
-                    Ok((parent_fd, leaf)) => mkdirat_leaf(&parent_fd, &leaf, effective_mode),
-                    Err(_) => Err(e),
-                }
-            }
+            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => self
+                .open_backing_parent(&physical)
+                .and_then(|(parent, leaf)| mkdirat_leaf(&parent, &leaf, effective_mode)),
             Err(e) => Err(e),
         };
         match mkdir_result {
@@ -417,12 +406,9 @@ impl SkillFs {
 
         let unlink_result = match std::fs::remove_file(&physical) {
             Ok(()) => Ok(()),
-            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
-                match self.open_parent_dir_for(&path_str) {
-                    Ok((parent_fd, leaf)) => unlinkat_leaf(&parent_fd, &leaf, 0),
-                    Err(_) => Err(e),
-                }
-            }
+            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => self
+                .open_backing_parent(&physical)
+                .and_then(|(parent, leaf)| unlinkat_leaf(&parent, &leaf, 0)),
             Err(e) => Err(e),
         };
         match unlink_result {
@@ -645,12 +631,9 @@ impl SkillFs {
 
         let rmdir_result = match std::fs::remove_dir(&physical) {
             Ok(()) => Ok(()),
-            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
-                match self.open_parent_dir_for(&path_str) {
-                    Ok((parent_fd, leaf)) => unlinkat_leaf(&parent_fd, &leaf, libc::AT_REMOVEDIR),
-                    Err(_) => Err(e),
-                }
-            }
+            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => self
+                .open_backing_parent(&physical)
+                .and_then(|(parent, leaf)| unlinkat_leaf(&parent, &leaf, libc::AT_REMOVEDIR)),
             Err(e) => Err(e),
         };
         match rmdir_result {
@@ -940,6 +923,49 @@ impl SkillFs {
             return;
         }
 
+        // Refuse untrusted directory renames that shift a skill directory
+        // carrying `.skill-meta` across skill-slot <-> passthrough depth
+        // boundaries (preventing relocation into a wrapper subtree and back).
+        let is_skill_slot = |pt: &PathType| {
+            matches!(
+                pt,
+                PathType::SkillDir { .. }
+                    | PathType::InboxSkillDir { .. }
+                    | PathType::NestedSkillDir { .. }
+            )
+        };
+        let is_passthrough_slot = |pt: &PathType| {
+            matches!(
+                pt,
+                PathType::Passthrough { .. }
+                    | PathType::InboxPassthrough { .. }
+                    | PathType::NestedPassthrough { .. }
+            )
+        };
+        let crosses_skill_meta_depth = (is_skill_slot(&old_path_type)
+            && is_passthrough_slot(&new_path_type))
+            || (is_passthrough_slot(&old_path_type) && is_skill_slot(&new_path_type));
+        if crosses_skill_meta_depth
+            && self.resolve_physical_path(&old_path).is_some_and(|p| {
+                std::fs::symlink_metadata(p.join(crate::security::SKILL_META_DIR)).is_ok()
+            })
+            && !self.evaluate_trusted_writer(req).is_allowed()
+        {
+            self.emit_op_event_with_detail(
+                req,
+                &old_path_type,
+                SkillEventKind::Rename,
+                SkillEventAction::Rejected,
+                Some(libc::EACCES),
+                None,
+                Some(format!(
+                    "class=skill_meta_depth_shift old={old_path} new={new_path}"
+                )),
+            );
+            reply.error(libc::EACCES);
+            return;
+        }
+
         // Passthrough labels can denote real directories as well as files.
         // Preserve directory moves while refusing non-directories in virtual
         // directory slots, with the errno used by create at the same slot.
@@ -966,12 +992,12 @@ impl SkillFs {
             // A cached entry's absolute physical path can exceed PATH_MAX.
             // Probe through its parent fd without following symlinks, and
             // propagate probe errors rather than allowing an untyped move.
-            match self
-                .open_parent_dir_for(&old_path)
-                .map_err(std::io::Error::from_raw_os_error)
-                .and_then(|(parent_fd, leaf)| fstatat_leaf(&parent_fd, &leaf, false))
-            {
-                Ok(meta) if meta.st_mode & libc::S_IFMT != libc::S_IFDIR => {
+            let Some(old_physical) = self.resolve_physical_path(&old_path) else {
+                reply.error(libc::EROFS);
+                return;
+            };
+            match self.backing_metadata(&old_physical) {
+                Ok(meta) if !meta.is_dir() => {
                     self.ro_warn("rename", &new_path);
                     self.emit_op_event_with_detail(
                         req,
@@ -1213,7 +1239,7 @@ impl SkillFs {
                         skill_name: new_name,
                         ..
                     },
-                ) if self.skill_layout == crate::path::SkillLayout::Hermes
+                ) if self.skill_layout == SkillLayout::Hermes
                     && matcher.is_staging_root(old_name) =>
                 {
                     if !crate::security::install::is_valid_staging_rename_target(new_name, matcher)
@@ -1286,7 +1312,8 @@ impl SkillFs {
                 PathType::SkillDir {
                     skill_name: new_name,
                 },
-            ) if self.skill_source_path(new_name).is_none()
+            ) if self.skill_layout == SkillLayout::Flat
+                && self.flat_skill_source_path(new_name).is_none()
                 && matches!(
                     std::fs::symlink_metadata(&resolved_new_physical),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound
@@ -1314,8 +1341,8 @@ impl SkillFs {
         // surgery below would otherwise evict the replaced name's mapping
         // even though that path is still live.
         let hardlink_noop = match (
-            backing_object_identity(&old_physical),
-            backing_object_identity(&new_physical),
+            backing_object_identity(self, &old_physical),
+            backing_object_identity(self, &new_physical),
         ) {
             (Some(old_id), Some(new_id)) => old_id == new_id,
             _ => false,
@@ -1328,30 +1355,17 @@ impl SkillFs {
         };
         let rename_result = match rename_result {
             Ok(()) => Ok(()),
-            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
-                // Long-path fallback: rename via two parent dir fds + leafs.
-                // Both sides may exceed PATH_MAX on the absolute physical
-                // path even when each parent dir individually fits.
-                let old_parent = old_physical
-                    .parent()
-                    .and_then(|parent| open_dir_path(parent).ok())
-                    .zip(old_physical.file_name().map(|leaf| leaf.to_os_string()));
-                let new_parent = new_physical
-                    .parent()
-                    .and_then(|parent| open_dir_path(parent).ok())
-                    .zip(new_physical.file_name().map(|leaf| leaf.to_os_string()));
-                match (old_parent, new_parent) {
-                    (Some((old_fd, old_leaf)), Some((new_fd, new_leaf))) => {
-                        let flags: u32 = if no_replace {
-                            SUPPORTED_RENAME_FLAGS
-                        } else {
-                            0
-                        };
-                        renameat2_leaf(&old_fd, &old_leaf, &new_fd, &new_leaf, flags)
-                    }
-                    _ => Err(e),
-                }
-            }
+            Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => self
+                .open_backing_parent(&old_physical)
+                .and_then(|(old_parent, old_leaf)| {
+                    let (new_parent, new_leaf) = self.open_backing_parent(&new_physical)?;
+                    let flags = if no_replace {
+                        SUPPORTED_RENAME_FLAGS
+                    } else {
+                        0
+                    };
+                    renameat2_leaf(&old_parent, &old_leaf, &new_parent, &new_leaf, flags)
+                }),
             Err(e) => Err(e),
         };
 
@@ -1599,8 +1613,9 @@ impl SkillFs {
                         }
                         // I4: start post-publish grace session after staging rename.
                         if let Some(ref pp_ctrl) = self.post_publish_controller {
-                            pp_ctrl.start_session(
+                            pp_ctrl.start_session_for_dir(
                                 id,
+                                new_physical.clone(),
                                 crate::security::PostPublishSessionKind::StagingRename,
                             );
                         }
@@ -2021,32 +2036,15 @@ impl SkillFs {
 /// *distinct* FUSE inodes CAN reach this daemon with a single backing
 /// object — the caller must recognize it by identity, and the old path is
 /// gone after the rename, so the probe runs before it.
-///
-/// When the leaf's absolute path exceeds `PATH_MAX`, the plain
-/// `symlink_metadata` fails with `ENAMETOOLONG` even though the parent
-/// directory still opens and `fstatat` with just the leaf component
-/// succeeds — the same shape the rename fallback in `rename_impl` relies
-/// on for the physical rename itself. The identity probe must take that
-/// same shape: without the fallback, a same-object rename whose paths
-/// exceed `PATH_MAX` was misclassified as a replace (the metadata error
-/// fell into "different objects"), the physical rename then succeeded
-/// through the dirfd fallback as a POSIX no-op, and the inode surgery
-/// evicted a still-live alias's mapping.
-fn backing_object_identity(physical: &Path) -> Option<(u64, u64)> {
-    match std::fs::symlink_metadata(physical) {
-        Ok(meta) => {
-            use std::os::unix::fs::MetadataExt;
-            Some((meta.dev(), meta.ino()))
-        }
-        Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
-            let parent = physical.parent()?;
-            let leaf = physical.file_name()?;
-            let dir = open_dir_path(parent).ok()?;
-            let st = fstatat_leaf(&dir, leaf, false).ok()?;
-            Some((st.st_dev as u64, st.st_ino as u64))
-        }
-        Err(_) => None,
+fn backing_object_identity(fs: &SkillFs, physical: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = match std::fs::symlink_metadata(physical) {
+        Err(e) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => fs.backing_metadata(physical),
+        result => result,
     }
+    .ok()?;
+    Some((meta.dev(), meta.ino()))
 }
 
 #[cfg(test)]
@@ -2416,22 +2414,33 @@ mod tests {
         assert!(!fs.store_entry_backs_manifest("absent", &source.path().join("x/SKILL.md")));
     }
 
+    fn identity_fixture() -> (tempfile::TempDir, SkillFs) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fs = SkillFs::new(
+            dir.path().join("mount"),
+            dir.path().to_path_buf(),
+            Arc::new(RwLock::new(SkillStore::new())),
+            false,
+        );
+        (dir, fs)
+    }
+
     #[test]
     fn same_backing_object_is_detected_for_hard_links() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let (dir, fs) = identity_fixture();
         let a = dir.path().join("a");
         let b = dir.path().join("b");
         std::fs::write(&a, b"x").expect("file a");
         std::fs::hard_link(&a, &b).expect("hard link a b");
 
-        let a_id = backing_object_identity(&a).expect("identity a");
-        let b_id = backing_object_identity(&b).expect("identity b");
+        let a_id = backing_object_identity(&fs, &a).expect("identity a");
+        let b_id = backing_object_identity(&fs, &b).expect("identity b");
         assert!(a_id == b_id, "two names for one object must be recognized");
     }
 
     #[test]
     fn distinct_objects_are_not_confused() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let (dir, fs) = identity_fixture();
         let a = dir.path().join("a");
         let b = dir.path().join("b");
         let d = dir.path().join("d");
@@ -2439,9 +2448,9 @@ mod tests {
         std::fs::write(&b, b"y").expect("file b");
         std::fs::create_dir(&d).expect("dir d");
 
-        let a_id = backing_object_identity(&a).expect("identity a");
-        let b_id = backing_object_identity(&b).expect("identity b");
-        let d_id = backing_object_identity(&d).expect("identity d");
+        let a_id = backing_object_identity(&fs, &a).expect("identity a");
+        let b_id = backing_object_identity(&fs, &b).expect("identity b");
+        let d_id = backing_object_identity(&fs, &d).expect("identity d");
         assert!(a_id != b_id);
         assert!(a_id != d_id);
     }
@@ -2450,13 +2459,13 @@ mod tests {
     fn a_replaced_file_is_not_the_same_object() {
         // The ordinary replacement case: rename over an unrelated file
         // must NOT be treated as a no-op.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let (dir, fs) = identity_fixture();
         let a = dir.path().join("a");
         let b = dir.path().join("b");
         std::fs::write(&a, b"x").expect("file a");
         std::fs::write(&b, b"y").expect("file b");
-        let a_id = backing_object_identity(&a).expect("identity a");
-        let b_id = backing_object_identity(&b).expect("identity b");
+        let a_id = backing_object_identity(&fs, &a).expect("identity a");
+        let b_id = backing_object_identity(&fs, &b).expect("identity b");
         assert!(a_id != b_id);
     }
 
@@ -2495,12 +2504,12 @@ mod tests {
         use std::io::Write;
         use std::os::unix::io::AsRawFd;
 
-        let dir = tempfile::tempdir().expect("tempdir");
+        let (dir, fs) = identity_fixture();
         let (deep, leaf_a, leaf_b) = deep_dir_with_overlong_leaves(dir.path());
 
         // Create the file and its hard-link alias through the parent dir
         // fd: the absolute paths cannot be used for that (ENAMETOOLONG).
-        let parent = open_dir_path(&deep).expect("open deep parent");
+        let parent = std::fs::File::open(&deep).expect("open deep parent");
         {
             let mut f = crate::sys::openat_leaf(
                 &parent,
@@ -2530,9 +2539,9 @@ mod tests {
         assert!(std::fs::symlink_metadata(deep.join(&leaf_b)).is_err());
 
         // The dirfd fallback recognizes both names as one object.
-        let a_id = backing_object_identity(&deep.join(&leaf_a))
+        let a_id = backing_object_identity(&fs, &deep.join(&leaf_a))
             .expect("identity beyond PATH_MAX for leaf a");
-        let b_id = backing_object_identity(&deep.join(&leaf_b))
+        let b_id = backing_object_identity(&fs, &deep.join(&leaf_b))
             .expect("identity beyond PATH_MAX for leaf b");
         assert_eq!(a_id, b_id, "the alias pair must share one identity");
 
@@ -2548,7 +2557,7 @@ mod tests {
             .expect("create leaf c via dirfd");
             f.write_all(b"other").expect("write leaf c");
         }
-        let c_id = backing_object_identity(&deep.join(&leaf_c))
+        let c_id = backing_object_identity(&fs, &deep.join(&leaf_c))
             .expect("identity beyond PATH_MAX for leaf c");
         assert_ne!(a_id, c_id);
     }

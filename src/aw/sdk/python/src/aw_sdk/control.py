@@ -1,6 +1,7 @@
 """One authenticated application loop consumes cooperative control intents."""
 
 import asyncio
+import logging
 import os
 from pathlib import Path
 import re
@@ -21,6 +22,7 @@ class Controller:
         self.enabled = automatic
         self.stopped = False
         self.finished = False
+        self.poll_failed = False
         self.identity = None
         self.active = None
         self.wake = asyncio.Event()
@@ -30,22 +32,21 @@ class Controller:
     async def stop(self) -> None:
         if self.stopping is None:
             self.stopping = asyncio.create_task(self.finish())
-        try:
-            await asyncio.shield(self.stopping)
-        finally:
-            if self.stopping.done():
-                self.finished = True
+        await asyncio.shield(self.stopping)
 
     async def finish(self) -> None:
-        self.stopped = True
-        self.wake.set()
-        await self.running
-        if self.identity and self.instance.control_key:
-            try:
-                await self.call({"action": "withdraw", "key": self.instance.control_key})
-            except AwError as error:
-                if not error.unavailable and error.code != "stale_service":
-                    raise
+        try:
+            self.stopped = True
+            self.wake.set()
+            await self.running
+            if self.identity and self.instance.control_key:
+                try:
+                    await self.call({"action": "withdraw", "key": self.instance.control_key})
+                except AwError as error:
+                    if not error.unavailable and error.code != "stale_service":
+                        raise
+        finally:
+            self.finished = True
 
     async def loop(self) -> None:
         while not self.stopped:
@@ -79,7 +80,7 @@ class Controller:
         )
         return response["result"]
 
-    async def cycle(self) -> None:
+    async def poll(self) -> dict:
         instance = self.instance
         discovery = await rpc(instance.endpoint, None, {"method": "status"}, instance.timeout_ms)
         if discovery["result"].get("sdk_control_protocol") != VERSION:
@@ -97,7 +98,7 @@ class Controller:
                 "request_id": str(uuid4()),
                 "owner": {"pid": os.getpid(), "start_ticks": ticks},
             }
-        snapshot = await self.call(
+        return await self.call(
             {
                 "action": "poll",
                 "key": instance.control_key,
@@ -106,6 +107,20 @@ class Controller:
                 "handle": instance.connection["handle"] if instance.connection else None,
             }
         )
+
+    async def cycle(self) -> None:
+        instance = self.instance
+        try:
+            snapshot = await self.poll()
+        except AwError as error:
+            if error.unavailable or error.code in {"stale_service", "sdk_control_unsupported"}:
+                raise
+            # A failed poll cannot invalidate an installed policy or cancel reconnect.
+            if not self.poll_failed:
+                logging.getLogger(__name__).warning("AW control poll failed")
+            self.poll_failed = True
+            return
+        self.poll_failed = False
         instance.application_id = snapshot["application_id"]
         request = snapshot.get("request")
         if self.stopped:

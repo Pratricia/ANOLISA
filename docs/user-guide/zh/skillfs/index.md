@@ -333,6 +333,55 @@ Views 阶段执行前的状态为 `unknown`，执行后为 `absent`、`loaded` �
 后续标记 `default = true` 的 views 仍是 secondary。没有默认 view 时，显式分配的
 secondary skills 保持 secondary，未分配的 skills 仍纳入有效默认视图。
 
+#### 检查同名 skill 的生效来源
+
+无需创建挂载点或启动 FUSE 会话，即可在本地磁盘上验证多源优先级。在 Linux 临时目录中
+准备两个均包含有效 `demo/SKILL.md` 的源目录，使用绝对路径写入挂载配置，然后对比反转
+`sources` 顺序前后的 JSON 输出：
+
+```bash
+tmp=$(mktemp -d)
+mkdir -p "$tmp/source-a/demo" "$tmp/source-b/demo"
+
+cat > "$tmp/source-a/demo/SKILL.md" <<'EOF'
+---
+name: demo
+description: Demo skill from source A
+---
+Body from source A.
+EOF
+
+cat > "$tmp/source-b/demo/SKILL.md" <<'EOF'
+---
+name: demo
+description: Demo skill from source B
+---
+Body from source B.
+EOF
+
+cat > "$tmp/mount.toml" <<EOF
+mountpoint = "$tmp/mnt"
+sources = ["$tmp/source-a", "$tmp/source-b"]
+EOF
+
+skillfs explain --config "$tmp/mount.toml" --skill demo --format json
+
+cat > "$tmp/mount.toml" <<EOF
+mountpoint = "$tmp/mnt"
+sources = ["$tmp/source-b", "$tmp/source-a"]
+EOF
+
+skillfs explain --config "$tmp/mount.toml" --skill demo --format json
+rm -rf "$tmp"
+```
+
+两次执行均返回退出码 `0`，且 `status` 为 `"complete"`、`selection_status` 为
+`"discovered"`。第一次输出中，`skills[0].selected.source` 为 `"$tmp/source-a"` 的
+规范路径，`skills[0].shadowed[0].source` 为 `"$tmp/source-b"` 的规范路径（对应
+`path` 字段分别指向各自的 `demo/SKILL.md`）。反转 `sources` 顺序后，
+`skills[0].selected.source` 与 `skills[0].shadowed[0].source` 互换位置：
+`"$tmp/source-b"` 成为胜出副本，`"$tmp/source-a"` 移入 `shadowed[0]`。
+
 #### 查询运行中的挂载
 
 对于至少有两个不同配置来源的 Linux `--managed` 挂载，使用挂载者的用户身份、
@@ -446,6 +495,9 @@ skills = ["apple-notes", "blogwatcher"]
 
 default view 会直接出现在挂载后的 skill 视图中。Secondary views 由虚拟
 `skill-discover` skill 列出，其 `SKILL.md` 包含 skill 名称和 source path。
+启用安全激活后，`skill-discover/SKILL.md` 只列出激活后可读取的 skill，
+并显示其已批准版本的描述。Secondary view 中的 `source_path` 默认指向可读取的
+SkillFS 挂载视图。
 
 未分配到任何 view 的 skill 会纳入内存中的有效 default view。挂载不改写
 `skillfs-views.toml`；需要持久化分配时显式编辑配置，修改视图配置后重挂载生效。
@@ -899,6 +951,10 @@ scan 和 resolve 决策。
 
 Decision-command mode 与 activation file mode、`--notify-socket`、
 `--activation-events-log`、`--ledger-backing-root` 和 `--control-socket` 互斥。
+
+对分类 source 原位挂载时（`SOURCE` 和 `MOUNTPOINT` 指向同一目录），
+SkillFS 会在启动时拒绝 `--decision-command`。原位挂载后，刷新子进程访问的是扁平 FUSE 视图，无法读取 `<source>/<category>/<skill>`。
+请使用独立挂载点，或在原位挂载时使用 `--activation-mode file --ledger-backing-root`。
 
 ## Install 协议
 

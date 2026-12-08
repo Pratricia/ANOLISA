@@ -175,6 +175,7 @@ def _run_first_turn_via_api(text: str,
     _RETRYABLE = (httpx.ReadTimeout, httpx.ConnectTimeout, httpx.WriteTimeout)
 
     last_exc: BaseException | None = None
+    succeeded = False
     t0 = time.monotonic()
     deadline = t0 + timeout
     for attempt in range(1, max_retries + 2):  # max_retries+1 total attempts
@@ -218,6 +219,7 @@ def _run_first_turn_via_api(text: str,
                     resp.raise_for_status()
                     resp.read()
             last_exc = None
+            succeeded = True
             break
         except httpx.HTTPStatusError as exc:
             wall = time.monotonic() - t_attempt
@@ -258,8 +260,10 @@ def _run_first_turn_via_api(text: str,
         _set_agent_error(reason)
         return ""
 
-    # Deadline exceeded without a successful response
-    if time.monotonic() > deadline:
+    # Deadline exceeded without a successful response.  A response that
+    # finished streaming after the deadline is kept: the gateway has already
+    # run the whole turn and written its session.
+    if not succeeded:
         wall = time.monotonic() - t0
         reason = f"http_wall_clock_timeout_{wall:.0f}s (limit={timeout}s)"
         _set_agent_error(reason)
@@ -503,13 +507,16 @@ def _session_jsonl_files(sdir: Path) -> list[Path]:
             if not p.name.endswith(".trajectory.jsonl")]
 
 
-def _find_session_file(session_id: str, agent_id: str | None = None) -> str:
-    """Find session file by ID, or fall back to most recently modified."""
+def _find_session_file(session_id: str, agent_id: str | None = None, *,
+                       allow_latest: bool = True) -> str:
+    """Look up a transcript by ID, with an optional first-turn fallback."""
     sessions_dir = _agent_sessions_dir(agent_id) if agent_id else SESSIONS_DIR
     if session_id:
         session_file = Path(sessions_dir) / f"{session_id}.jsonl"
         if session_file.exists():
             return str(session_file)
+    if not allow_latest:
+        return ""
     sessions = _session_jsonl_files(Path(sessions_dir))
     if sessions:
         return str(max(sessions, key=lambda p: p.stat().st_mtime))
@@ -670,7 +677,7 @@ def _call_user_agent_llm(ua_config: dict, persona: str,
 
 
 def _run_agent_continue(session_id: str, message: str, timeout: int,
-                        agent_id: str | None = None) -> str:
+                        agent_id: str | None = None, *, transcript_id: str | None = None) -> str:
     """Continue an existing openclaw agent session with a new message.
 
     Returns session file path or empty string on failure.
@@ -678,11 +685,13 @@ def _run_agent_continue(session_id: str, message: str, timeout: int,
     result_json = f"/tmp/openclaw_agent_result_{session_id}_cont.json"
     err_log = f"/tmp/openclaw_agent_{session_id}_cont.err"
 
+    # The gateway may choose its own session ID. Keep the trial ID for log cleanup.
+    target_id = transcript_id or session_id
     proc_timeout = timeout + 60
 
     cmd = [
         "openclaw", "agent",
-        "--session-id", session_id,
+        "--session-id", target_id,
         "--message", message,
         "--thinking", "high",
         "--timeout", str(timeout),
@@ -721,8 +730,8 @@ def _run_agent_continue(session_id: str, message: str, timeout: int,
         _set_agent_error(f"cli_exit_{rc}: {_read_err_tail(err_log)}")
 
     actual_id = _extract_session_id_from_result(result_json)
-    session_file = _find_session_file(actual_id or session_id,
-                                      agent_id=agent_id)
+    session_file = _find_session_file(actual_id or target_id, agent_id=agent_id,
+                                      allow_latest=False)
     if not session_file and not last_agent_error():
         _set_agent_error("session_file_missing")
     return session_file
@@ -821,8 +830,8 @@ def run_agent_with_user_agent(session_id: str, task_yaml: str, timeout: int,
 
         # Continue agent session with UserAgent's reply
         ua_message = f"[user_agent]\n{ua_reply}"
-        session_file = _run_agent_continue(session_id, ua_message, timeout,
-                                           agent_id=agent_id)
+        session_file = _run_agent_continue(session_id, ua_message, timeout, agent_id=agent_id,
+                                           transcript_id=Path(session_file).stem)
         if not session_file:
             log(f"  [user-agent] Failed to continue session at round {round_num}")
             break

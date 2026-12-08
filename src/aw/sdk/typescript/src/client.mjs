@@ -4,52 +4,24 @@ import { encodeApprovalInput, parseApprovalInput, presentApprovals } from "./app
 export { checkNativeApprovalInput, presentApprovals, toAcpPermissionRequest, resolveAcpPermissionResponse, SingleUseAcpOptions } from "./approval.mjs";
 import { readFile, realpath } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { checkedReplacement, cloneStrictPlainJson, jsonEqual, matchesTool, UNCLONEABLE, withSignal } from "./source-helpers.mjs";
+import { checkedReplacement, cloneStrictPlainJson, jsonEqual, matchesTool, parseSdkDirective, UNCLONEABLE, withSignal } from "./source-helpers.mjs";
 import { AwError, rpc, SDK, sameIdentity } from "./transport.mjs";
 export { AwError } from "./transport.mjs";
-export { Admission } from "./admission.mjs";
-import { Controller } from "./control.mjs";
+export { Admission, degradesAttachment } from "./admission.mjs";
+import {
+  Controller,
+  releaseRegistration,
+  releaseTask,
+  retryPendingReleases,
+  scheduleReleaseRetry,
+  shutdownInstance,
+} from "./control.mjs";
 const neutral = () => ({
   code: 0,
   stdout: Buffer.alloc(0),
   stderr: Buffer.alloc(0),
 });
 const UNSET = Symbol("unset");
-
-function isPlainRecord(value) {
-  if (value === null || typeof value !== "object" || Array.isArray(value))
-    return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-function parseSdkDirective(event, directive) {
-  if (directive === undefined || directive === null) return ["none", undefined];
-  if (!isPlainRecord(directive)) throw new AwError("invalid_callback_response");
-  const keys = Object.keys(directive);
-  const kind = directive.type;
-  if (
-    event === "tool.before" &&
-    kind === "replace_input" &&
-    keys.length === 2 &&
-    Object.hasOwn(directive, "input")
-  ) {
-    if (!isPlainRecord(directive.input))
-      throw new AwError("invalid_callback_response");
-    return ["replace_input", directive.input];
-  }
-  if (event === "tool.after") {
-    if (kind === "withhold_result" && keys.length === 1)
-      return ["withhold", undefined];
-    if (
-      kind === "replace_result" &&
-      keys.length === 2 &&
-      Object.hasOwn(directive, "result")
-    )
-      return ["replace_result", directive.result];
-  }
-  throw new AwError("invalid_callback_response");
-}
 
 export class Instance {
   constructor(options) {
@@ -83,6 +55,7 @@ export class Instance {
       throw new AwError("invalid_reconnect_interval");
     this.state = "detached";
     this.tasks = new Set();
+    this.releases = new Set();
     this.closed = false;
   }
   async connect() {
@@ -107,19 +80,9 @@ export class Instance {
         throw new AwError("sdk_protocol_version");
       const identity = discovery.identity;
       if (this.retired && sameIdentity(this.retired.identity, identity)) {
-        await rpc(
-          o.endpoint,
-          identity,
-          {
-            method: "registration",
-            command: {
-              action: "release",
-              handle: this.retired.handle,
-            },
-          },
-          o.timeoutMs,
-        );
-        this.retired.released = true;
+        await this.releaseRegistration(this.retired);
+        for (const task of [...this.releases])
+          if (task.connection === this.retired) await task.close();
       }
       this.retired = undefined;
       this.cwd = await realpath(o.cwd ?? process.cwd());
@@ -199,7 +162,8 @@ export class Instance {
       this.startPresenter();
       this.pending = undefined;
       this.state = "ready";
-      this.lastError = undefined;
+      this.attachmentUnavailable = false;
+      this.lastError = this.reportedFault = undefined;
       return true;
     } catch (error) {
       this.lastError = error;
@@ -216,14 +180,17 @@ export class Instance {
     if (this.connecting) throw new AwError("sdk_control_busy");
     clearInterval(this.timer);
     this.timer = undefined;
+    this.releasePaused = false;
     this.controller = new Controller(this, automatic);
+    scheduleReleaseRetry(this, 0);
   }
   async detachControl() {
     if ([...this.tasks].some((task) => !task.closed && !task.fallback))
       throw new AwError("sdk_control_busy");
     this.detaching = true;
     try {
-      await Promise.all([...this.tasks].map((task) => task.close()));
+      const pending = [...new Set([...this.tasks, ...this.releases])];
+      const settled = await Promise.allSettled(pending.map((task) => task.close()));
       const connection =
         this.connection ??
         this.retired ??
@@ -232,23 +199,19 @@ export class Instance {
         if (
           !this.controller?.identity ||
           sameIdentity(connection.identity, this.controller.identity)
-        ) {
-          await rpc(
-            this.options.endpoint,
-            connection.identity,
-            {
-              method: "registration",
-              command: { action: "release", handle: connection.handle },
-            },
-            this.options.timeoutMs,
-          );
-          connection.released = true;
-        }
+        )
+          await this.releaseRegistration(connection);
+      }
+      for (let i = 0; i < settled.length; i++) {
+        if (settled[i].status !== "rejected") continue;
+        if (connection?.released && pending[i].connection === connection)
+          await pending[i].close();
+        else throw settled[i].reason;
       }
       this.presenter?.abort();
       this.connection = this.retired = this.pending = undefined;
       this.state = "detached";
-      this.lastError = undefined;
+      this.lastError = this.reportedFault = undefined;
     } finally {
       this.detaching = false;
     }
@@ -272,6 +235,8 @@ export class Instance {
     if (this.controller && !this.controller.finished)
       throw new AwError("sdk_control_already_listening");
     if (this.closed) throw new AwError("instance_closed");
+    this.releasePaused = false;
+    scheduleReleaseRetry(this, 0);
     this.startPresenter();
     if (this.timer) return;
     const attempt = () => {
@@ -284,10 +249,16 @@ export class Instance {
     this.timer = setInterval(attempt, this.options.reconnectMs);
     this.timer.unref();
   }
+  retryRelease() {
+    return retryPendingReleases(this);
+  }
   async stop() {
+    this.releasePaused = true;
     this.presenter?.abort();
     clearInterval(this.timer);
     this.timer = undefined;
+    clearTimeout(this.releaseTimer);
+    this.releaseTimer = undefined;
     await this.pump;
     return (
       this.controller?.stop().catch((error) => {
@@ -299,6 +270,7 @@ export class Instance {
     if (this.connection === connection) {
       this.presenter?.abort();
       this.state = "unavailable";
+      this.attachmentUnavailable = true;
       this.retired = connection;
       this.connection = undefined;
     }
@@ -330,6 +302,8 @@ export class Instance {
     this.tasks.add(task);
     try {
       await task.open(deferAcknowledgement);
+      // close() may have drained this Task after the Service acknowledged it.
+      if (this.closed || task.closed) throw new AwError(this.closed ? "instance_closed" : "task_closed");
       return task;
     } catch (error) {
       try {
@@ -338,36 +312,19 @@ export class Instance {
       throw error;
     }
   }
-  async close() {
+  /** Report attachment shutdown faults without replacing the native outcome. */
+  async closeAttached() {
+    try { await this.close(); }
+    catch { process.stderr.write("AW attached instance release failed\n"); }
+  }
+  close() {
     this.closed = true;
-    await this.stop();
-    await this.controller?.stop();
-    if (this.connecting) await this.connecting.catch(() => {});
-    await Promise.all([...this.tasks].map((task) => task.close()));
-    const connection =
-      this.connection ??
-      this.retired ??
-      (this.pending?.handle ? this.pending : undefined);
-    this.connection = undefined;
-    this.state = "closed";
-    if (connection) {
-      try {
-        await rpc(
-          this.options.endpoint,
-          connection.identity,
-          {
-            method: "registration",
-            command: {
-              action: "release",
-              handle: connection.handle,
-            },
-          },
-          this.options.timeoutMs,
-        );
-      } catch (error) {
-        if (!error.unavailable) throw error;
-      }
-    }
+    // Concurrent callers share one shutdown; a failed one can be retried.
+    this.closing ??= shutdownInstance(this).finally(() => { this.closing = undefined; });
+    return this.closing;
+  }
+  releaseRegistration(connection) {
+    return releaseRegistration(this, connection);
   }
 }
 
@@ -382,6 +339,9 @@ export class Task {
     this.cwd = cwd ?? instance.cwd;
     this.environment = { ...(environment ?? instance.environment) };
   }
+  get closedOrPending() {
+    return Boolean(this.closed || this.closing || this.instance.releases?.has(this));
+  }
   async call(
     operation,
     signal = this.signal,
@@ -394,7 +354,7 @@ export class Task {
           : (signal ?? this.signal);
     }
     signal?.throwIfAborted();
-    if (this.closed || this.closing) throw new AwError("task_closed");
+    if (this.closedOrPending) throw new AwError("task_closed");
     if (this.fallback) return null;
     if (this.connectionError) throw this.connectionError;
     try {
@@ -410,9 +370,9 @@ export class Task {
       return this.fallback ? null : response.result;
     } catch (error) {
       if (signal?.aborted) throw signal.reason;
-      if (error.unavailable) {
+      if (error.unavailable || error.code === "stale_service") {
         this.instance.lost(this.connection, error);
-        if (this.fallback) return null;
+        if (this.fallback && error.unavailable) return null;
       }
       throw error;
     }
@@ -432,11 +392,12 @@ export class Task {
     this.binding = binding;
     // Native factories may need the snapshot before they can install callbacks.
     this.acknowledgementDeferred = deferAcknowledgement;
-    this.routes =
-      (await this.call({
-        method: "scope_policy",
-        instance_id: binding.instance_id,
-      })) ?? this.routes;
+    const routes = await this.call({
+      method: "scope_policy",
+      instance_id: binding.instance_id,
+    });
+    if (!routes && !this.fallback) throw new AwError("scope_policy_unavailable");
+    if (routes) this.routes = routes;
     // Updates can change routes between tasks. Confirm the current snapshot.
     if (!this.fallback) {
       if ((await this.instance.options.install(this.routes)) !== true)
@@ -457,7 +418,7 @@ export class Task {
     const instance = this.instance;
     return Boolean(
       this.acknowledged && !this.acknowledgementDeferred && this.binding &&
-      !this.closed && !this.closing && !this.fallback && !this.connectionError &&
+      !this.closedOrPending && !this.fallback && !this.connectionError &&
       instance.state === "ready" && !instance.closed && !instance.detaching &&
       instance.tasks.has(this) && this.connection &&
       this.connection === instance.connection && !this.connection.released
@@ -475,30 +436,40 @@ export class Task {
     try {
       await this.closeEvent(hook, payload);
     } catch (error) {
-      // Preserve the original failure/cancellation and stop new task admission.
-      this.instance.lastError = error;
+      // Normalization rejected this payload before the Service could open an event.
+      if (error instanceof AwError && error.code === "sdk_input_invalid") return;
+      // Uncertain cleanup affects only the Task that owns the event.
+      this.connectionError = error;
     }
   }
   /** Drain an interrupted event independently of the caller's aborted signal. */
   async closeEvent(hook, payload) {
     if (this.closing) return this.closing;
-    if (!this.binding || this.closed || this.fallback || this.connectionError)
+    if (!this.binding || this.closed || this.instance.releases?.has(this) || this.fallback || this.connectionError)
       return;
-    await this.call(
-      {
-        method: "sdk_callback",
-        instance_id: this.binding.instance_id,
-        event: hook.event,
-        step_id: hook.step,
-        native_input: payload,
-        close: true,
-      },
-      null,
-    );
+    try {
+      await rpc(
+        this.instance.options.endpoint,
+        this.connection.identity,
+        {
+          method: "sdk_callback",
+          instance_id: this.binding.instance_id,
+          event: hook.event,
+          step_id: hook.step,
+          native_input: payload,
+          close: true,
+        },
+        this.instance.options.timeoutMs,
+      );
+    } catch (error) {
+      if (error.code === "stale_service") this.instance.lost(this.connection, error);
+      else if (error.code !== "sdk_input_invalid") this.connectionError = error;
+      throw error;
+    }
   }
   async invokeStepRaw(hook, payload, signal, checkSnapshot) {
     signal?.throwIfAborted();
-    if (this.closed || this.closing) throw new AwError("task_closed");
+    if (this.closedOrPending) throw new AwError("task_closed");
     if (this.fallback) return { ...neutral(), directive: undefined };
     let result = await this.call(
       {
@@ -528,7 +499,10 @@ export class Task {
       if (result?.decision === "block") return { ...neutral(), code: 2, reasonCode: result.reason_code };
       throw new AwError("approval_closed");
     }
-    if (!result) return { ...neutral(), directive: undefined };
+    if (!result) {
+      if (this.fallback) return { ...neutral(), directive: undefined };
+      throw new AwError("invalid_callback_response");
+    }
     const bytes = (value) =>
       Array.isArray(value) &&
       value.length <= 1024 * 1024 &&
@@ -566,7 +540,7 @@ export class Task {
   /** Emit from an installed semantic boundary and adopt block, rewrites and withholding. */
   async emit(event, payload, signal = this.signal, verifyNative, stringBinding = false) {
     signal?.throwIfAborted();
-    if (this.closed || this.closing) throw new AwError("task_closed");
+    if (this.closedOrPending) throw new AwError("task_closed");
     if (this.instance.options.capabilities.adapter !== "sdk")
       throw new AwError("semantic_profile_required");
     if (!Object.hasOwn(this.instance.options.capabilities.events, event))
@@ -654,29 +628,13 @@ export class Task {
       this.closing = undefined;
     }
   }
-  async release() {
-    if (this.binding && !this.connection.released) {
-      try {
-        await rpc(
-          this.instance.options.endpoint,
-          this.connection.identity,
-          {
-            method: "release_instance",
-            instance_id: this.binding.instance_id,
-          },
-          this.instance.options.timeoutMs,
-        );
-      } catch (error) {
-        // Deferred native wiring can outlast the unacknowledged Scope lease.
-        const expired =
-          this.acknowledgementDeferred && error.code === "unknown_instance";
-        const lost =
-          (this.fallback || this.connectionError) &&
-          (error.unavailable || error.code === "stale_service");
-        if (!expired && !lost) throw error;
-      }
-    }
+  finalizeRelease() {
+    this.pendingReleaseError = undefined;
     this.closed = true;
     this.instance.tasks.delete(this);
+    this.instance.releases.delete(this);
+  }
+  release() {
+    return releaseTask(this);
   }
 }

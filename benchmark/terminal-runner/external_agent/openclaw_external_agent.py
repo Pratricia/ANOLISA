@@ -134,6 +134,32 @@ def _strip_trailing_shell_comment(line: str) -> str:
     return line
 
 
+def _find_unquoted_heredoc(line: str) -> tuple[str, str, str] | None:
+    """Locate the first <<'MARK' operator that sits outside quotes.
+
+    Returns (marker, before, after) — the text before and after the
+    operator — or None when the line has no unquoted heredoc operator. An
+    operator inside a quoted string (echo "<<'EOF'") is data, not a
+    heredoc: matching it would swallow the following commands as body.
+    """
+    for m in re.finditer(r"<<\s*'(\w+)'", line):
+        quote: str | None = None
+        escaped = False
+        for char in line[: m.start()]:
+            if escaped:
+                escaped = False
+            elif char == "\\" and quote != "'":
+                escaped = True
+            elif char in ("'", '"'):
+                if quote is None:
+                    quote = char
+                elif quote == char:
+                    quote = None
+        if quote is None:
+            return m.group(1), line[: m.start()], line[m.end():]
+    return None
+
+
 class OpenClawExternalAgent(BaseAgent):
     """Route between an OpenClaw process on the **host** and a Harbor Docker container.
 
@@ -495,29 +521,30 @@ class OpenClawExternalAgent(BaseAgent):
                     )
                     parsed = self._try_parse_json(stderr_text) or self._try_parse_json(stdout_text)
 
-                if returncode != 0:
-                    final_result = self._build_result(
-                        returncode,
-                        stdout_text,
-                        stderr_text,
-                        parsed,
-                        container_id,
-                        iteration,
-                        all_executions,
-                    )
-                    break
-
-            # A successful retry response also establishes the session that the
-        # following rounds need.
+            # Even an unsuccessful response can identify the trial transcript.
             if not oc_session_id and isinstance(parsed, dict):
-                agent_meta = (parsed.get("meta") or {}).get("agentMeta") or {}
-                oc_session_id = agent_meta.get("sessionId")
-                if oc_session_id:
+                meta = parsed.get("meta")
+                agent_meta = meta.get("agentMeta") if isinstance(meta, dict) else None
+                session_id = agent_meta.get("sessionId") if isinstance(agent_meta, dict) else None
+                if isinstance(session_id, str) and session_id:
+                    oc_session_id = session_id
                     self.logger.info(
                         "%s: session established (%s...)",
                         _LOG_PREFIX,
                         oc_session_id[:12],
                     )
+
+            if returncode != 0:
+                final_result = self._build_result(
+                    returncode,
+                    stdout_text,
+                    stderr_text,
+                    parsed,
+                    container_id,
+                    iteration,
+                    all_executions,
+                )
+                break
 
             # Extract commands from parsed response.
             commands = self._extract_commands(parsed)
@@ -623,7 +650,9 @@ class OpenClawExternalAgent(BaseAgent):
             }
 
         # Collect per-round token usage from OpenClaw session JSONL.
-        session_token_report = self._collect_session_tokens(profile_config_dir, agent_id)
+        session_token_report = self._collect_session_tokens(
+            profile_config_dir, agent_id, oc_session_id
+        )
         if session_token_report:
             final_result["session_tokens"] = session_token_report
 
@@ -636,15 +665,25 @@ class OpenClawExternalAgent(BaseAgent):
     # Session token collection
     # ==================================================================
 
-    def _collect_session_tokens(self, profile_dir: str, agent_id: str) -> dict[str, Any] | None:
+    def _collect_session_tokens(
+        self, profile_dir: str, agent_id: str, session_id: str | None = None
+    ) -> dict[str, Any] | None:
         """Read OpenClaw session JSONL and extract per-round token usage."""
         sessions_dir = os.path.join(profile_dir, "agents", agent_id, "sessions")
         jsonl_files = sorted(glob.glob(os.path.join(sessions_dir, "*.jsonl")))
         if not jsonl_files:
             return None
 
-        # Use the most recent session file (by mtime).
-        jsonl_path = max(jsonl_files, key=os.path.getmtime)
+        if session_id:
+            session_filename = f"{session_id}.jsonl"
+            jsonl_path = next(
+                (path for path in jsonl_files if os.path.basename(path) == session_filename),
+                None,
+            )
+            if jsonl_path is None:
+                return None
+        else:
+            jsonl_path = max(jsonl_files, key=os.path.getmtime)
 
         rounds: list[dict[str, Any]] = []
         total_input = 0
@@ -818,17 +857,68 @@ class OpenClawExternalAgent(BaseAgent):
                 i += 1
                 continue
 
-            # Detect heredoc: "<cmd> <<'MARKER' > <file>"
-            # \S+ matches any command (cat, tee, etc.) — single pattern suffices.
-            m = re.match(r"(\S+)\s*<<\s*'(\w+)'\s*>\s*(\S+)", line)
+            # Detect heredoc in its legal forms — but only when the
+            # operator sits OUTSIDE quotes (an operator inside a quoted
+            # string, echo "<<'EOF'", is data and would swallow the next
+            # commands as body):
+            #   "<cmd> <<'MARK' > file" / ">> file"  (redirect after)
+            #   "<cmd> [>>] file <<'MARK'"           (redirect before)
+            #   "<cmd ...> <<'MARK'"                  (bare; tee and friends
+            #                                          write the file
+            #                                          themselves)
+            # Before this, only the first form was recognized: ">>"
+            # captured the target file as literally ">", and the other
+            # forms let every body line leak into the steps as a
+            # standalone command.
             marker: str | None = None
             target_file: str | None = None
-            if m:
-                marker = m.group(2)
-                target_file = m.group(3)
+            cmd_text: str | None = None
+            heredoc = _find_unquoted_heredoc(line)
+            if heredoc:
+                marker, before, after = heredoc
+                m = re.match(r"\s*(>>?)\s*(\S+)\s*$", after)
+                if m:
+                    # "<cmd> <<'MARK' > file" / ">> file"  (redirect after)
+                    target_file = m.group(2)
+                else:
+                    m = re.match(r"(.+?)\s+(>>?)\s+(\S+)\s*$", before)
+                    if m:
+                        # "<cmd> [>>] file <<'MARK'"       (redirect before)
+                        target_file = m.group(3)
+                    else:
+                        # Bare form: only known writers infer a target.
+                        # tee writes the file named on its command line;
+                        # an interpreter reading stdin (python3 -) writes
+                        # nothing, let alone a file named "-".
+                        cmd_text = before.strip()
+                        words = before.split()
+                        j = 0
+                        while j < len(words) and (
+                            words[j] in ("sudo", "nohup", "nice", "command")
+                            or (words[j] == "env" and j + 1 < len(words))
+                        ):
+                            j += 1
+                            while (
+                                j < len(words)
+                                and "=" in words[j]
+                                and not words[j].startswith("-")
+                            ):
+                                j += 1
+                        if j < len(words) and words[j] == "tee":
+                            args = [
+                                w for w in words[j + 1 :] if not w.startswith("-")
+                            ]
+                            if args:
+                                target_file = args[-1]
 
-            if marker and target_file:
-                block = [f"Write {target_file} with heredoc:"]
+            if marker:
+                if target_file:
+                    label = f"Write {target_file} with heredoc:"
+                else:
+                    # keep the receiving command in the step: an
+                    # interpreter's stdin heredoc is a run step, not a write
+                    label = f"Provide heredoc input to `{cmd_text}`:"
+                block = [label]
                 i += 1
                 body_lines: list[str] = []
                 while i < len(lines):

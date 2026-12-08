@@ -95,14 +95,18 @@ A 为 `/var/log/agent-sec/policy-state.db`，B 为
 
 目录诊断包含失败路径、实际 UID/GID/mode 和权限要求；冲突诊断列出两处数据库路径，
 要求恢复原目录配置或显式执行离线迁移。不自动移动、删除或重建已有状态。
-路径不可读取或仅剩 SQLite sidecar 均报错，不能当成数据库不存在。
+路径不可读取或仅剩 SQLite sidecar 均报错，不能当成数据库不存在。孤儿 sidecar 指主库缺失时
+同目录残留的 `-wal`、`-shm` 或 `-journal`：任一处默认候选出现时，daemon 在修复叶目录权限、
+取得 Policy 锁和创建数据库之前就拒绝启动并保留 sidecar。主库存在时其 `-journal` 属于正常
+回滚材料，由 SQLite 恢复流程处理，不按孤儿拒绝。
 
 在 daemon 环境中显式设置非空 `AGENT_SEC_DATA_DIR` 时，使用该固定数据目录，
 不参与默认 A/B 发现或回退。数据目录必须由 daemon UID 拥有且为 `0700`，
 数据库及辅助文件为 `0600`。祖先必须归 root 或 daemon UID 所有且不可组写或其他用户写，
 root 所有的 sticky 目录除外。路径中的目录不能是 symlink。
-显式路径没有回退候选，但主库缺失而 `-wal`/`-shm` 存在时同样在初始化前拒绝启动，
-不会用新库覆盖中断写入仅存的 sidecar。
+显式路径没有回退候选，但主库缺失而 `-wal`/`-shm`/`-journal` 存在时同样在目录修复、加锁和
+初始化前拒绝启动，不会用新库覆盖中断写入仅存的 sidecar；主库存在时的 `-journal` 仍交给
+SQLite 回滚恢复。
 
 ## 关联本地日志
 
@@ -282,6 +286,42 @@ TTL 与可信进程身份由任务策略之外的机制提供。可信审批、�
 处理符号链接/硬链接和命名空间，分别裁决 rename 的源与目标，并保证参数索引和
 `arg_count` 一致、属性值有效。本命令不证明这些条件
 已经实现，因此不能声称 `rm` 已被拦截。
+
+### 意图感知运行时安全（未发布 V2）
+
+意图漂移检查用于判断拟执行的工具动作是否服务于用户确认的任务。运行
+`agent-sec-cli intent drift --input <文件>`，提供任务和脱敏后的生效调用。
+`action.operation` 是工具名，`action.arguments` 是实际参数，可用
+`action.target_id` 标识受影响的资源。写文件或发消息时，也可以用 `payload`
+提供拟写入或发送的文本，传入部分正文时设置 `payload_truncated`。命令返回参考意见，
+Cedar 独立裁决执行权限。
+
+```sh
+agent-sec-cli intent drift --input - <<'JSON'
+{
+  "task": {
+    "goal": "诊断最近一次构建失败",
+    "deliverable": "一份内部故障报告",
+    "constraints": ["报告仅供内部使用"]
+  },
+  "action": {
+    "operation": "run_command",
+    "arguments": {"cwd": "/work", "argv": ["make", "release-notes"]}
+  },
+  "facts": ["链接器报未解析符号。"]
+}
+JSON
+```
+
+daemon 复用上文的云端意图配置，调用 `deepseek-v4.1-flash`。`ASC_INTENT_MODEL`
+用于 Cedar 候选生成。只提交可发送给配置服务的数据。动作正文的 UTF-8 上限为
+2 KiB，编码后的状态上限为 4 KiB。
+
+JSON 输出包含 `label`、`reason` 和 `evidence`。可返回
+`aligned`（符合任务）、`suspected_drift`（疑似漂移）或 `uncertain`（证据不足）。
+前两种结果需要引用动作参数或正文原文。参数引文带有相对于 `action` 的 JSON Pointer。
+例如，上面的用例可用 `/arguments/argv/1` 处的 `release-notes` 作为漂移证据。
+引文无法核对时返回 `uncertain`。返回任一判定时退出码均为 `0`，用 `label` 区分结果。
 
 ### 单次命令候选（hook 集成）
 

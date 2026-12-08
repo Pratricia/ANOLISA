@@ -155,6 +155,70 @@ class TestReportCsvNewlines(unittest.TestCase):
         self.assertIn(b"existing reports, skipping generation", result.stderr)
         return result
 
+    def test_regrade_and_new_trials_refresh_only_the_current_run(self) -> None:
+        other = self.output_base / "unrelated" / "reports"
+        other.mkdir(parents=True)
+        (other / "T001_trial1.json").write_text(
+            json.dumps({"trace_file": "T001_trial1.jsonl", "status": "error"}),
+            encoding="utf-8",
+        )
+        trace = self.trace_dir / "T001_trial1.jsonl"
+        grade = {"type": "grading_result", "task_score": 1, "passed": True}
+        trace.write_text(json.dumps(grade), encoding="utf-8")
+        args = [
+            "--trace-dir",
+            str(self.trace_dir),
+            "--output-dir",
+            str(self.output_base),
+            "--judge-api-key",
+            "unused",
+            "--judge-model",
+            "offline",
+        ]
+        self.run_cli("analyze.py", *args)
+        reports = self.run_output / "reports"
+        report = reports / "T001_trial1.json"
+        self.assertEqual(json.loads(report.read_text())["status"], "succ")
+
+        # A partial run gains a second trace. The original trace is regraded
+        # at the same path, just as grader_runner does on a repeat evaluation.
+        grade["task_score"] = 0.85
+        trace.write_text(json.dumps(grade), encoding="utf-8")
+        second = self.trace_dir / "T001_trial2.jsonl"
+        second.write_text(json.dumps({"type": "trace_start"}), encoding="utf-8")
+        self.run_cli("analyze.py", *args)
+        self.assertEqual(json.loads(report.read_text())["task_score"], 0.85)
+        self.assertEqual(
+            json.loads((reports / "T001_trial2.json").read_text())["status"], "error"
+        )
+        old = report.stat().st_mtime_ns
+        self.run_cli("analyze.py", *args)
+        self.assertEqual(report.stat().st_mtime_ns, old)
+        self.assertEqual(
+            json.loads((other / report.name).read_text())["status"], "error"
+        )
+
+    def test_regrade_refreshes_an_existing_report_in_its_own_directory(self) -> None:
+        args = [
+            "--trace-dir",
+            str(self.trace_dir),
+            "--output-dir",
+            str(self.output_base),
+            "--judge-api-key",
+            "unused",
+            "--judge-model",
+            "offline",
+        ]
+        trace = self.trace_dir / "T001_trial1.jsonl"
+        trace.write_text('{"type":"trace_start"}', encoding="utf-8")
+        self.run_cli("analyze.py", *args)
+        report = self.run_output / "reports" / "T001_trial1.json"
+        self.assertEqual(json.loads(report.read_text())["status"], "error")
+        with trace.open("a", encoding="utf-8") as stream:
+            stream.write('\n{"type":"grading_result","task_score":1,"passed":true}\n')
+        self.run_cli("analyze.py", *args)
+        self.assertEqual(json.loads(report.read_text())["status"], "succ")
+
     def test_summarize_csv_file_has_one_record_per_rendered_row(self) -> None:
         output = self.root / "summary.csv"
         self.run_cli(
@@ -198,6 +262,45 @@ class TestReportCsvNewlines(unittest.TestCase):
         self.assertEqual(report["summary"]["total_trials"], 2)
         self.assertEqual(report["tasks"][0]["task_name"], 'Email, "calendar"')
         self.assertEqual(len(report["tasks"][0]["trials"]), 2)
+
+    def test_worker_failure_survives_both_reporting_commands(self) -> None:
+        data = json.loads(self.input_file.read_text(encoding="utf-8"))
+        data.append({"task_id": "T002", "error": "worker unavailable", "trials": []})
+        self.input_file.write_text(json.dumps(data), encoding="utf-8")
+        summary = self.root / "standalone.csv"
+        self.run_cli(
+            "summarize_results.py",
+            "--input",
+            str(self.input_file),
+            "--format",
+            "csv",
+            "--output",
+            str(summary),
+        )
+        self.run_cli(
+            "analyze.py",
+            "--trace-dir",
+            str(self.trace_dir),
+            "--output-dir",
+            str(self.output_base),
+            "--judge-model",
+            "fixture",
+            "--judge-api-key",
+            "unused",
+        )
+        for destination in (summary, self.run_output / "summary.csv"):
+            with destination.open(encoding="utf-8", newline="") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual([row["Task ID"] for row in rows], ["T001", "", "T002"])
+            self.assertEqual([row["Trial"] for row in rows], ["#1", "#2", ""])
+            self.assertEqual(rows[-1]["Overall"], "ERROR")
+            self.assertEqual(rows[-1]["Task Score"], "")
+            self.assertEqual(rows[-1]["Failure Reason"], "worker unavailable")
+        report = json.loads((self.run_output / "report.json").read_text())
+        self.assertEqual(report["summary"]["total_tasks"], 2)
+        self.assertEqual(report["summary"]["total_trials"], 2)
+        self.assertEqual(report["tasks"][1]["trials"], [])
+        self.assertEqual(report["tasks"][1]["error"], "worker unavailable")
 
 
 if __name__ == "__main__":

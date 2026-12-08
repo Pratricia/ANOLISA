@@ -213,6 +213,13 @@ ID，另外返回 `ws_id`、`registered_path`、`generation` 和 `diff_digest`�
 `diff_digest`、`operation_id` 和 `operation_digest`。传入 `--result -w <ws_id>`
 和同一份 stdin JSON 即可查询持久化结果。结果含 `status: "result"` 和
 `evidence`，后者可能为 `null`。
+`evidence` 为 `null` 不能证明该回滚没有执行。每个工作区最多保留 256 条回滚
+receipt；新的 guarded 回滚需要空位时，daemon 会淘汰结果 generation 已不是当前
+generation 的成功 receipt，因此早已被后续回滚取代的旧操作之后可能查询为 `null`。
+重放这条原始请求会以 `GenerationMismatch` 拒绝，同样不能据此判断原结果。
+Started 和 Unknown receipt 不会被淘汰；只剩它们和产生当前 generation 的 receipt
+时，新的 guarded 回滚以 `EvidenceCapacityReached` 拒绝。详见
+`src/ws-ckpt/docs/design/guarded-checkpoint-v2_zh.md` 的「保留与持久化」。
 
 ### cleanup 中断后的快照恢复
 
@@ -253,6 +260,10 @@ ws-ckpt delete -w "/path/to/workspace" -s "complete-snapshot-id" --force
 daemon；不支持恢复预览的旧 daemon 无法执行此 CLI 流程。
 
 正常情况下，`recover` 将已注册工作区复制回普通目录，再删除受管子卷和快照。
+虽然命令查询阶段会解析 CLI 传入的路径别名，但实际执行文件恢复时要求已注册工作区
+的父目录路径全部为真实目录（不含符号链接分量），且在复制与发布期间保持不变；若
+已注册路径的任一父目录分量为符号链接，或父目录在恢复过程中发生变更，`recover`
+会 fail-closed 中止操作，既不沿符号链接写入，也不删除受管子卷与快照。
 如果文件已恢复，但 daemon 无法保存更新后的注册记录，命令会报错退出并保留索引。
 解决状态目录的写入问题后，运行 `ws-ckpt unregister -w <workspace>` 完成注销。
 
@@ -420,7 +431,29 @@ CLI 与 daemon 应使用同一构建版本一同升级；reload 回复包含扩�
 }
 ```
 
+将 `workspace` 设为工作区路径或已注册的工作区 ID。
+
+如果更新保存了新目标并返回初始化警告，配置仍会显示新目标。新工作区就绪前，
+未指定工作区的创建检查点、回滚、回滚预览和删除快照操作会报错，插件也会跳过自动检查点。
+显式传入 `workspace` 的操作仍使用指定目标。如果插件仍可用且保留着工作区绑定，
+`ws-ckpt-list`、`ws-ckpt-diff` 和 `ws-ckpt-status` 继续查询最后一次成功绑定的工作区。
+如果插件注册或环境检查失败，这些工具会提示插件不可用。
+
+解决警告所报告的问题后，在目标目录之外的会话中，请 Agent 将默认工作区重新设为同一路径或 ID。
+例如，可以说「请把默认工作区重新设为 `/projects/b`」。Agent 会重试初始化，成功后即可恢复默认操作。
+
+自动检查点已启用且默认工作区就绪时，OpenClaw 每轮结束都会解析配置中的工作区 ID，
+即使没有待处理的回滚跳过记录。查询失败时，OpenClaw 会记录错误并跳过本轮检查点。
+
 OpenClaw 和 Hermes 同步 `cronSchedules` 时，会管理使用插件生成的快照 ID、消息和 cron 元数据的条目。给手动设置的夜间任务指定自己的快照 ID 或消息，就可以在同一工作区保留独立的快照计划。
+
+定时快照支持路径中含 `%` 的工作区。但如果路径里 `%` 前紧跟字面量反斜杠（例如
+`/data/a\%b`），这是永久限制：cron 会吞掉 `%` 前的反斜杠，任何 crontab 行都无法把
+该路径原样传给 `ws-ckpt`。为这类工作区添加或设置定时计划会失败，重试也无效；请重命名
+目录，或改用 `%` 前没有反斜杠的路径。删除计划仍然可用：把 `cronSchedules` 设为空列表
+或迁移到其他工作区时，插件会删除它为该路径生成的条目，并保留其他 crontab 行。如需手动
+清理，执行 `crontab -e`，删除该路径对应的 `ws-ckpt checkpoint -w` 行；crontab 中 `%`
+前的反斜杠会显示为两个（`-w '/data/a\\%b'`）。
 
 ### Hermes 插件配置
 
@@ -437,8 +470,8 @@ hermes config set plugins.ws-ckpt.workspace /home/user/projects/my-project
 插件成功执行非预览回滚后，仅跳过被恢复工作区在下一次轮次结束时的自动检查点。
 例如，显式回滚工作区 B 后，配置中的工作区 A 仍会正常创建自动检查点。
 如果在 hook 执行前切换工作区，仅当 hook 实际操作的是本轮已恢复的工作区时才会跳过。
-待消费的跳过记录随后清除，即使自动检查点已关闭或插件不可用，后续轮次仍正常创建检查点。
-预览和失败的回滚不会设置跳过记录。没有待消费的回滚跳过记录时，这项检查不会解析注册路径。
+匹配的轮次结束 hook 会清除待消费的跳过记录，即使自动检查点已关闭或插件不可用。
+预览和失败的回滚不会设置跳过记录。
 
 OpenClaw 将回滚工具绑定到宿主提供的 `sessionKey`；工具工厂还提供 `sessionId` 时，
 会同时绑定该标识。其他会话的 `agent_end` 不会消费这份状态。OpenClaw 2026.2.13 的
@@ -454,11 +487,13 @@ Hermes 自 2026.6.19 起向工具 handler 传递 `session_id`；更早的版本�
 直到该会话的下一次轮次结束或插件进程退出。
 
 回滚可以使用工作区 ID 或注册路径。没有路径分隔符的参数（`.` 和 `..` 除外）会在非预览回滚前
-通过 `ws-ckpt status -w <selector> --format json` 解析。查询失败时不会执行回滚；
-请检查 daemon 状态，或改用注册的绝对路径。配置中的工作区如果也是这种参数，
-轮次结束时有待消费记录才会查询。此时查询失败会记录日志、消费待处理状态，并尝试正常创建检查点。
-使用路径的操作和没有待消费记录的轮次不会增加 status 查询。这些查询是独立的 daemon 请求，
-不与并发注销、重新注册工作区构成原子事务。
+通过 `ws-ckpt status -w <selector> --format json` 解析。查询失败时插件会跳过回滚。
+请检查 daemon 状态，或改用注册的绝对路径。
+
+Hermes 仅在自动检查点已启用且有待消费的回滚跳过记录时，才会在轮次结束时解析配置中的工作区 ID。
+查询失败时，Hermes 会记录错误，并继续尝试创建本轮检查点。
+
+使用注册路径可跳过工作区 ID 查询。查询和实际操作是独立的 daemon 请求，工作区可能在两者之间被注销或重新注册。
 
 使用路径时，请使用工作区的注册路径，包括路径末尾的符号链接，而不是链接所指向的当前快照目录。
 父目录别名和等价路径写法仍表示同一个注册路径。

@@ -4,10 +4,21 @@ import asyncio
 from copy import deepcopy
 import json
 import inspect
+import logging
 import os
 from pathlib import Path
 from typing import Any, Callable
 
+from aw_sdk._cleanup import (
+    close_task_event,
+    detach_instance_control,
+    drain,
+    fresh_error,
+    release_task,
+    retry_pending_releases,
+    schedule_release_retry,
+    shutdown,
+)
 from aw_sdk._source_helpers import is_plain_json, matches_tool, parse_sdk_directive, reply_directive
 from aw_sdk.approval import poll_approval, present_approvals, presenter_capabilities
 from aw_sdk.transport import AwError, SDK, register_sdk_command, rpc, same_identity
@@ -51,13 +62,20 @@ class Instance:
         self.environment = dict(os.environ if environment is None else environment)
         self.config, self.timeout_ms, self.reconnect_ms = config, timeout_ms, reconnect_ms
         self.state = "detached"
-        self.last_error: Exception | None = None
+        self.wait_for_attach = True
+        self._last_error: Exception | None = None
+        self._reported_fault: str | None = None
         self.connection: dict | None = None
         self.pending: dict | None = None
         self.retired: dict | None = None
         self.tasks: set[Task] = set()
+        self._releases: dict[Task, None] = {}
         self._connecting: asyncio.Task | None = None
+        self._shutdown: asyncio.Task | None = None
         self._loop: asyncio.Task | None = None
+        self._release_loop: asyncio.Task | None = None
+        self._release_paused = False
+        self._reconciling: asyncio.Task | None = None
         self.closed = False
         self.controller = None
         self.control_key = None
@@ -68,6 +86,16 @@ class Instance:
     @property
     def availability(self) -> str:
         return self._availability
+
+    @property
+    def last_error(self) -> Exception | None:
+        return self._last_error
+
+    @last_error.setter
+    def last_error(self, error: Exception | None) -> None:
+        self._last_error = None if error is None else fresh_error(error)
+        if error is None:
+            self._reported_fault = None
 
     async def installed(self, routes: dict, install: Callable | None = None) -> None:
         ready = (self.install if install is None else install)(routes)
@@ -97,10 +125,7 @@ class Instance:
                 raise AwError("sdk_protocol_version")
             identity = discovery["identity"]
             if self.retired and same_identity(self.retired["identity"], identity):
-                await self._registration(
-                    identity, {"action": "release", "handle": self.retired["handle"]}
-                )
-                self.retired["released"] = True
+                await self._release_registration(self.retired)
             self.retired = None
             recovered = self.pending and same_identity(self.pending["identity"], identity)
             if recovered:
@@ -164,7 +189,7 @@ class Instance:
     async def registration_routes(self) -> dict:
         """Read the ready registration's active routes without opening a Task."""
         connection = self.connection
-        if connection is None:
+        if self.closed or connection is None:
             raise AwError("instance_not_ready")
         handle = connection["handle"]
         snapshot = await self._registration(
@@ -181,6 +206,19 @@ class Instance:
         )
         return response["result"]
 
+    def _registration_to_release(self) -> dict | None:
+        return self.connection or self.retired or (
+            self.pending if self.pending and "handle" in self.pending else None
+        )
+
+    async def _release_registration(self, connection: dict) -> None:
+        reply = await self._registration(
+            connection["identity"], {"action": "release", "handle": connection["handle"]}
+        )
+        if reply.get("state") != "released" or reply.get("handle") != connection["handle"]:
+            raise AwError("release_not_confirmed")
+        connection["released"] = True
+
     def listen(self, *, automatic: bool = False) -> None:
         """Publish cooperative support; automatic attachment is explicitly selected."""
         from aw_sdk.control import Controller
@@ -193,32 +231,12 @@ class Instance:
             raise AwError("sdk_control_busy")
         if self._loop:
             self._loop.cancel()
+        self._release_paused = False
         self.controller = Controller(self, automatic)
+        schedule_release_retry(self, immediate=True)
 
     async def detach_control(self) -> None:
-        if any(not task.closed and not task.fallback for task in self.tasks):
-            raise AwError("sdk_control_busy")
-        self.detaching = True
-        try:
-            await asyncio.gather(*(task.close() for task in list(self.tasks)))
-            connection = (
-                self.connection
-                or self.retired
-                or (self.pending if self.pending and "handle" in self.pending else None)
-            )
-            if connection and (
-                not self.controller
-                or not self.controller.identity
-                or same_identity(connection["identity"], self.controller.identity)
-            ):
-                await self._registration(
-                    connection["identity"], {"action": "release", "handle": connection["handle"]}
-                )
-                connection["released"] = True
-            self.connection = self.retired = self.pending = None
-            self.state, self.last_error = "detached", None
-        finally:
-            self.detaching = False
+        await detach_instance_control(self)
 
     def _start_presenter(self) -> None:
         if not self.on_approval_requested or not self.connection:
@@ -246,9 +264,14 @@ class Instance:
             raise AwError("sdk_control_already_listening")
         if self.closed:
             raise AwError("instance_closed")
+        self._release_paused = False
+        schedule_release_retry(self, immediate=True)
         self._start_presenter()
         if self._loop is None or self._loop.done():
             self._loop = asyncio.create_task(self._reconnect())
+
+    async def retry_release(self) -> None:
+        await retry_pending_releases(self)
 
     async def _reconnect(self) -> None:
         while not self.closed:
@@ -261,16 +284,21 @@ class Instance:
             await asyncio.sleep(self.reconnect_ms / 1000)
 
     async def stop(self) -> None:
+        self._release_paused = True
         if self._presenter is not None:
             self._presenter.cancel()
             await asyncio.gather(self._presenter, return_exceptions=True)
             self._presenter = None
-        if self.controller:
-            await self.controller.stop()
-        if self._loop is not None:
-            self._loop.cancel()
-            await asyncio.gather(self._loop, return_exceptions=True)
-            self._loop = None
+        try:
+            if self.controller:
+                await self.controller.stop()
+        finally:
+            for attr in ("_loop", "_release_loop"):
+                task = getattr(self, attr, None)
+                if task is not None:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                    setattr(self, attr, None)
 
     def lost(self, connection: dict, error: AwError | None = None) -> None:
         error = error or AwError("ECONNRESET", unavailable=True)
@@ -300,40 +328,28 @@ class Instance:
         if self.last_error and not (
             isinstance(self.last_error, AwError) and self.last_error.unavailable
         ):
-            raise self.last_error
+            raise fresh_error(self.last_error)
         task = Task(self, self.connection, cwd=cwd, environment=environment)
         self.tasks.add(task)
         try:
             await task.open(install=install)
+            if self.closed or task.closed or task._closing:
+                raise AwError("instance_closed" if self.closed else "task_closed")
             return task
         except BaseException:
-            try:
-                await task.close()
-            except Exception as cleanup_error:
-                self.last_error = cleanup_error
+            await task.close_attachment()
             raise
 
     async def close(self) -> None:
         self.closed = True
-        await self.stop()
-        if self._connecting:
-            await asyncio.gather(self._connecting, return_exceptions=True)
-            self._connecting = None
-        await asyncio.gather(*(task.close() for task in list(self.tasks)))
-        connection = (
-            self.connection
-            or self.retired
-            or (self.pending if self.pending and "handle" in self.pending else None)
-        )
-        if connection:
-            try:
-                await self._registration(
-                    connection["identity"], {"action": "release", "handle": connection["handle"]}
-                )
-            except AwError as error:
-                if not error.unavailable:
-                    raise
-        self.connection, self.state = None, "closed"
+        if self._shutdown is None:
+            self._shutdown = asyncio.create_task(shutdown(self))
+        closing = self._shutdown
+        try:
+            await drain(closing)
+        finally:
+            if closing.done() and self._shutdown is closing:
+                self._shutdown = None
 
     async def __aenter__(self) -> "Instance":
         await self.connect()
@@ -364,16 +380,31 @@ class Task:
         self.closed = False
         self._closing: asyncio.Task | None = None
         self._uncertain_release: tuple[dict, str] | None = None
-        self.connection_error: AwError | None = None
+        self._connection_error: Exception | None = None
         self.watch: ScopeWatch | None = None
 
-    async def call(self, operation: dict, timeout_ms: int | None = None) -> dict | None:
-        if self.closed or self._closing:
+    @property
+    def connection_error(self) -> Exception | None:
+        return self._connection_error
+
+    @connection_error.setter
+    def connection_error(self, error: BaseException | None) -> None:
+        self._connection_error = None if error is None else fresh_error(error)
+
+    @connection_error.deleter
+    def connection_error(self) -> None:
+        self._connection_error = None
+
+    def _check_open(self) -> None:
+        if self.instance.closed or self.closed or self._closing or self in self.instance._releases:
             raise AwError("task_closed")
+        if self.connection_error and not self.fallback:
+            raise fresh_error(self.connection_error)
+
+    async def call(self, operation: dict, timeout_ms: int | None = None) -> dict | None:
+        self._check_open()
         if self.fallback:
             return None
-        if self.connection_error:
-            raise self.connection_error
         try:
             response = await rpc(
                 self.instance.endpoint,
@@ -382,12 +413,12 @@ class Task:
                 self.instance.timeout_ms if timeout_ms is None else timeout_ms,
             )
             if self.connection_error and not self.fallback:
-                raise self.connection_error
+                raise fresh_error(self.connection_error)
             return None if self.fallback else response["result"]
         except AwError as error:
-            if error.unavailable:
+            if error.unavailable or error.code == "stale_service":
                 self.instance.lost(self.connection, error)
-                if self.fallback:
+                if self.fallback and error.unavailable:
                     return None
             raise
 
@@ -456,43 +487,27 @@ class Task:
             raise
 
     async def abort_event(self, hook: dict, payload: dict) -> None:
-        # A separate task keeps drain alive even if the caller is cancelled again.
-        cleanup = asyncio.create_task(self.close_event(hook, payload))
-        while not cleanup.done():
-            try:
-                await asyncio.shield(cleanup)
-            except asyncio.CancelledError:
-                continue
-            except Exception:
-                break
+        await drain(self._abort_event(hook, payload))
+
+    async def _abort_event(self, hook: dict, payload: dict) -> None:
         try:
-            cleanup.result()
-        except Exception as error:
-            self.instance.last_error = error
+            await self.close_event(hook, payload)
+        except (Exception, asyncio.CancelledError) as failure:
+            # Normalization rejects invalid input before the Service opens an event.
+            if isinstance(failure, AwError) and failure.code == "sdk_input_invalid":
+                return
+            if self.connection_error is None:
+                self.connection_error = AwError("event_cleanup_failed")
+            logging.getLogger(__name__).warning("AW event cleanup failed error=%s", type(failure).__name__)
 
     async def close_event(self, hook: dict, payload: dict) -> None:
         """Drain an interrupted event using its original Scope and correlation."""
-        if self._closing:
-            await asyncio.shield(self._closing)
-            return
-        if not self.binding or self.closed or self.fallback or self.connection_error:
-            return
-        await self.call(
-            {
-                "method": "sdk_callback",
-                "instance_id": self.binding["instance_id"],
-                "event": hook["event"],
-                "step_id": hook["step"],
-                "native_input": payload,
-                "close": True,
-            }
-        )
+        await close_task_event(self, hook, payload, rpc)
 
     async def _invoke_step_raw(
         self, hook: dict, payload: dict, check_snapshot: Callable | None = None
     ) -> tuple[int, bytes, bytes, Any]:
-        if self.closed or self._closing:
-            raise AwError("task_closed")
+        self._check_open()
         if self.fallback:
             return 0, b"", b"", None
         result = await self.call(
@@ -544,8 +559,7 @@ class Task:
 
     async def emit(self, event: str, payload: dict, *, verify_native: Callable | None = None, string_binding: bool = False) -> dict[str, Any]:
         """Emit at an installed boundary; caller adopts block, rewrites and withholding."""
-        if self.closed or self._closing:
-            raise AwError("task_closed")
+        self._check_open()
         if self.instance.capabilities.get("adapter") != "sdk":
             raise AwError("semantic_profile_required")
         if event not in self.instance.capabilities["events"]:
@@ -628,6 +642,8 @@ class Task:
 
     async def close(self) -> None:
         if self.closed:
+            self.instance.tasks.discard(self)
+            self.instance._releases.pop(self, None)
             return
         self._acknowledged = False
         if self._closing is None:
@@ -639,35 +655,28 @@ class Task:
             if closing.done() and self._closing is closing:
                 self._closing = None
 
+    async def close_attachment(self) -> None:
+        """Retire drained attachment work without overriding native completion."""
+        first_failure = self not in self.instance._releases
+        try:
+            await self.close()
+        except Exception as error:
+            if first_failure:
+                logging.getLogger(__name__).warning("AW release pending error=%s", type(error).__name__)
+        finally:
+            if not self.closed:
+                if first_failure:
+                    self.instance._release_paused = False
+                self.environment.clear()
+                if self.watch is not None and self.watch.closed:
+                    self.watch = None
+                # Rotate uncertain releases fairly. Only the original identity can retry.
+                self.instance._releases.pop(self, None)
+                self.instance._releases[self] = None
+                schedule_release_retry(self.instance)
+
     async def _release(self) -> None:
-        if self.watch is not None:
-            await self.watch.close()
-        if self.binding and not self.connection.get("released"):
-            identity = self.connection["identity"].copy()
-            scope_id = self.binding["instance_id"]
-            uncertain = self._uncertain_release
-            try:
-                if uncertain and not same_identity(uncertain[0], identity):
-                    raise AwError("stale_service")
-                await rpc(
-                    self.instance.endpoint,
-                    identity,
-                    {"method": "release_instance", "instance_id": scope_id},
-                    self.instance.timeout_ms,
-                )
-            except AwError as error:
-                if error.unavailable and error.request_sent:
-                    self._uncertain_release = (identity, scope_id)
-                already_released = (
-                    error.code == "unknown_instance" and uncertain == (identity, scope_id)
-                )
-                lost_connection = (self.fallback or self.connection_error) and (
-                    error.unavailable or error.code == "stale_service"
-                )
-                if not (already_released or lost_connection):
-                    raise
-        self.closed = True
-        self.instance.tasks.discard(self)
+        await release_task(self, rpc)
 
     async def __aenter__(self) -> "Task":
         return self

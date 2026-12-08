@@ -229,6 +229,16 @@ workspace path and full snapshot ID and also returns `ws_id`,
 from a JSON object on stdin. Query the durable result with
 `--result -w <ws_id>` and the same stdin JSON. The result has
 `status: "result"` and an `evidence` field, which may be `null`.
+A `null` evidence does not prove that the rollback never ran. Each
+workspace keeps at most 256 rollback receipts; when a new guarded rollback
+needs room, the daemon drops a successful receipt whose resulting
+generation is no longer live, so an old, superseded rollback can later read
+as `null`. Replaying that original request is rejected with
+`GenerationMismatch`, which does not reveal its outcome either. Started and
+Unknown receipts are never dropped; when only they and the receipt for the
+live generation remain, a new guarded rollback is rejected with
+`EvidenceCapacityReached`. See "Retention and durability" in
+`src/ws-ckpt/docs/design/guarded-checkpoint-v2.md`.
 
 ### Snapshot recovery after an interrupted cleanup
 
@@ -278,7 +288,13 @@ uses this preview and revalidation. Update the CLI and daemon together; an older
 daemon that does not support recovery preview cannot execute this CLI flow.
 
 Normally, `recover` copies a registered workspace into a plain directory, then
-removes its managed subvolume and snapshots. If the files are restored but the
+removes its managed subvolume and snapshots. While lookup resolves CLI path
+aliases, recovery itself requires the registered workspace's parent path to
+consist of real directories without symlink components and to remain unchanged
+while files are copied and published; if a registered parent component is a
+symlink or the parent directory changes during recovery, `recover` fails closed
+without writing through the symlink or deleting the managed subvolume and
+snapshots. If the files are restored but the
 daemon cannot save the updated registration, the command exits with an error
 and retains the index. Fix the state directory write error, then run
 `ws-ckpt unregister -w <workspace>` to finish removing the registration.
@@ -487,7 +503,41 @@ removing the manifest starts a fresh selection and is not a recovery procedure.
 }
 ```
 
+Set `workspace` to a path or a registered workspace ID.
+
+If a workspace update saves the new target and reports a setup warning,
+the configuration shows the new target. Until that workspace is ready,
+checkpoint, rollback, rollback preview, and snapshot deletion return an error
+when no workspace is specified. The plugin skips automatic checkpoints.
+Operations with an explicit `workspace` still use the specified target.
+If the plugin remains available and still has a workspace bound,
+`ws-ckpt-list`, `ws-ckpt-diff`, and `ws-ckpt-status` continue to query the last
+successfully bound workspace. If plugin registration or environment checks
+fail, these tools report that the plugin is unavailable.
+
+After fixing the reported problem, ask the Agent from a session outside the
+target directory to set the default workspace to the same path or ID again.
+For example, say “Set the default workspace to `/projects/b` again.”
+The Agent retries setup, and default operations resume once it succeeds.
+
+When automatic checkpoints are enabled and the default workspace is ready,
+OpenClaw looks up the configured workspace ID at the end of every turn, even
+without pending rollback suppression. If the lookup fails, OpenClaw logs the
+error and skips that turn's checkpoint.
+
 When OpenClaw or Hermes synchronizes the `cronSchedules` setting, it manages entries that use the generated snapshot ID, message, and cron metadata. You can keep a separate nightly checkpoint for the same workspace by giving that job its own snapshot ID or message.
+
+Scheduled checkpoints support workspace paths that contain `%`. A path with a
+literal backslash immediately before `%` (for example `/data/a\%b`) is a
+permanent limitation: cron consumes backslashes in front of `%`, so no
+crontab line can pass that path to `ws-ckpt` unchanged. Adding or setting
+schedules for such a workspace fails, and retrying does not help; rename the
+directory or choose a path without a backslash before `%`. Removing schedules
+still works: setting `cronSchedules` to an empty list or migrating to another
+workspace deletes the entries the plugin generated for that path and keeps
+other crontab lines. To clean up by hand, run `crontab -e` and delete the
+`ws-ckpt checkpoint -w` lines for that path; crontab shows the backslash before
+`%` doubled (`-w '/data/a\\%b'`).
 
 ### Hermes Plugin Configuration
 
@@ -508,10 +558,9 @@ checkpoint only for the workspace that was restored. For example, rolling
 back an explicit workspace B leaves the configured workspace A's automatic
 checkpoint enabled. If you change the workspace before the hook runs, the
 suppression applies only when the hook actually targets a restored workspace.
-Pending suppression is then cleared, even if automatic checkpoints
-are disabled or the plugin is unavailable. Later turns checkpoint normally.
-Preview and failed rollbacks do not arm suppression. Turns with no
-pending rollback do not resolve registration paths for this check.
+The matching turn-end hook clears pending suppression, even if automatic
+checkpoints are disabled or the plugin is unavailable. Preview and failed
+rollbacks do not arm suppression.
 
 OpenClaw binds the rollback tool to the host's `sessionKey`, and also to
 `sessionId` when the tool factory supplies it. Another session's `agent_end`
@@ -535,13 +584,16 @@ its session's next turn ends or the plugin process exits.
 You can address a rollback by workspace ID or registered path. A bare selector
 (with no path separator, except `.` and `..`) is resolved through
 `ws-ckpt status -w <selector> --format json` before a non-preview rollback.
-If that lookup fails, no rollback is executed; check daemon status or use the
-registered absolute path. A bare configured workspace also needs this lookup
-when a turn-end hook has pending suppression. If that lookup fails, the hook
-logs the failure, consumes the pending state and attempts its normal checkpoint.
-Path-addressed operations and turns without pending suppression add no status
-query. These lookups are separate daemon requests, not an atomic transaction
-with concurrent workspace unregister/re-registration.
+If that lookup fails, the plugin skips the rollback. Check daemon status or
+use the registered absolute path.
+
+Hermes resolves the configured workspace ID at turn end only when automatic
+checkpoints are enabled and rollback suppression is pending. If the lookup
+fails, Hermes logs the error and still attempts that turn's checkpoint.
+
+Using a registered path bypasses workspace ID lookups. The lookup and the operation
+are separate daemon requests. A workspace can be unregistered or
+re-registered between them.
 
 For path addressing, use the workspace's registered path, including its final
 symlink, rather than the live snapshot directory behind that link.

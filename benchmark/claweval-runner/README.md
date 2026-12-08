@@ -56,6 +56,21 @@ These must be installed **before** running `setup_env.py`:
 
 After setup, prefix every command with `uv run` (e.g. `uv run ce-runner --help`, `uv run pytest`, `uv run python scripts/list_tasks.py`). `ce-runner` and `claw-eval` are exposed as console scripts inside the venv and resolved automatically by `uv run`.
 
+### Running a unit test without a gateway
+
+From `benchmark/claweval-runner`, this task-inventory test uses temporary task
+files and does not need Docker, a model, or an OpenClaw gateway:
+
+```bash
+uv run pytest --noconftest -q tests/test_task_metadata_comments.py
+```
+
+Selecting one test file without `--noconftest` still loads the runner's session
+fixture. On teardown it cleans up ClawEval services and configuration and
+attempts to restart the gateway. Use `--noconftest` only for tests that do not
+depend on those fixtures. Run integration tests with the fixtures enabled in a
+dedicated evaluation environment, not against a shared gateway.
+
 ## Model Configuration
 
 ```bash
@@ -100,6 +115,10 @@ ce-runner supports three task prefixes with different execution modes:
 | M | Multimodal | HTTP API first turn (image/video attachments) + sandbox container |
 | C | User Agent | Multi-round agent ↔ UserAgent dialogue loop |
 
+Follow-up turns use the OpenClaw session returned by the preceding turn. This
+also applies when an image prompt opens an HTTP session with a gateway-generated
+ID. If the continuation transcript is missing, the runner reports that failure.
+
 ### Key Options
 
 | Option | Default | Description |
@@ -130,6 +149,16 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 ├── batch_results.json     # Per-trial results
 └── batch_summary.json     # Aggregate summary
 ```
+
+For each converted trial, `batch_results.json` retains the input and output token
+counts recorded in the trace, including measured zeros. A failed regrade does
+not erase those measurements. Older traces may omit them.
+
+For repeated trials, the batch summary records `mean_pass_at_1` as the mean
+single-attempt pass probability across tasks. The existing `pass_at_N` field
+counts tasks with at least one passing trial among N attempts. For example, if
+two tasks pass one and two of their two trials, respectively, the single-attempt
+estimate is 75% while both tasks pass at least once.
 
 When regrading with `python -m ce_runner.grader_runner --trace TRACE --task-yaml TASK`,
 the task YAML must match the `task_id` in the trace header. A mismatch reports
@@ -239,12 +268,24 @@ Core logic: `src/ce_runner/tool_injector.py`
 | `scripts/list_tasks.py` | List tasks grouped by prefix (T/M/C) and difficulty |
 | `scripts/debug_task.py` | Single-task interactive debug with verbose output |
 | `scripts/analyze.py` | Analyze batch trace artifacts |
-| `scripts/summarize_results.py` | Summarize batch results across runs |
-| `scripts/compare_session_trace_tokens.py` | Compare session/trace token totals, streaming large JSONL logs without buffering whole files |
+| `scripts/summarize_results.py` | Summarize batch results. With `--config`, a relative `defaults.trace_dir` (default: `traces`) is relative to the YAML file's directory. Use `--input` to select a specific results file instead. |
+| `scripts/compare_session_trace_tokens.py` | Compare session/trace token totals; report missing archives as `missing_session` and missing traces as `missing_trace` while streaming JSONL records |
 | `scripts/generate_trial_reports.py` | Generate per-trial detailed reports |
-| `scripts/prompt_task.py` | Display the system prompt for a given task |
+| `scripts/prompt_task.py` | Send a prompt to a task agent and print its reply |
 | `scripts/check_api_key.py` | Test API key connectivity |
 | `scripts/check_openclaw_env.py` | Inspect openclaw environment (`--fix` to cleanup) |
+
+For example, from `benchmark/claweval-runner`, the following runs a turn against
+the configured model. Use a dedicated evaluation gateway: the helper requires a
+running OpenClaw gateway, starts a Docker sandbox, configures task tools and
+mock services, and restarts the gateway before sending the prompt.
+
+```bash
+uv run python scripts/prompt_task.py T001zh_email_triage --prompt "List the available emails."
+```
+
+To inspect the task definition without starting services or calling a model,
+read `claw-eval/tasks/T001zh_email_triage/task.yaml` instead.
 
 The offline token comparison marks a trial `insufficient_evidence` when any
 supplied token count is not a non-negative integer. Other trials still appear

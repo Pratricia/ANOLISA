@@ -63,6 +63,15 @@ describe("validateCronExpr", () => {
   it("accepts complex expression", () => {
     expect(validateCronExpr("*/5 0-12 1,15 * 1-5")).toBe(true);
   });
+
+  it.each([
+    "0 * * * *\n",
+    "0\n*\n*\n*\n*",
+    "0\r*\r*\r*\r*",
+    "0 * * * *%id",
+  ])("rejects line breaks and percent in %j", (expr) => {
+    expect(validateCronExpr(expr)).toBe(false);
+  });
 });
 
 describe("parseSchedulesUpdate", () => {
@@ -277,6 +286,66 @@ describe("cron executable discovery", () => {
     expect(installed).toBe("");
   });
 
+  it("escapes % in workspace paths for Vixie cron and stays idempotent", async () => {
+    const wsPercent = "/tmp/100%done/a'%b";
+    let installed = "";
+    mockRunCrontab.mockImplementation(async (_args, opts) => {
+      if (opts?.input !== undefined) installed = opts.input;
+      return { exitCode: 0, stdout: installed, stderr: "" };
+    });
+
+    expect(await CrontabManager.sync(wsPercent, ["0 * * * *"])).toBe(true);
+    const line = installed.trim();
+    // Every % in the crontab line must be escaped with a preceding backslash.
+    expect(line).not.toMatch(/(?<!\\)%/);
+    expect(await CrontabManager.listInstalled(wsPercent)).toEqual(["0 * * * *"]);
+    expect(await CrontabManager.sync(wsPercent, ["0 * * * *"])).toBe(true);
+    expect(installed.trim()).toBe(line);
+    expect(await CrontabManager.remove(wsPercent)).toBe(true);
+    expect(installed).toBe("");
+  });
+
+  it.each([1, 2, 3])(
+    "fails closed for %i literal backslash(es) before % in the workspace",
+    async (backslashes) => {
+      // Cron pairs backslashes before %, so neither an odd nor an even run can
+      // be escaped into the original path; refuse instead of reporting success.
+      const workspace = `/tmp/a${"\\".repeat(backslashes)}%b`;
+      expect(await CrontabManager.sync(workspace, ["0 * * * *"])).toBe(false);
+      expect(mockRunCrontab).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["remove", (ws: string) => CrontabManager.remove(ws)],
+    ["empty sync", (ws: string) => CrontabManager.sync(ws, [])],
+  ])(
+    "%s still cleans up an owned entry for a backslash-percent workspace",
+    async (_name, cleanup) => {
+      // An entry an earlier revision installed for such a path stays
+      // removable; only installing new lines for it is refused.
+      const workspace = "/tmp/a\\%b";
+      const owned =
+        `0 * * * * /usr/bin/ws-ckpt checkpoint -w '/tmp/a\\\\%b' -s "cron-$(date +\\%s)"` +
+        ` -m "scheduled snapshot" --metadata '{"auto":true,"type":"cron"}' >/dev/null 2>&1`;
+      const unrelated = "5 4 * * * /usr/bin/backup";
+      let installed = `${owned}\n${unrelated}\n`;
+      mockRunCrontab.mockImplementation(async (_args, opts) => {
+        if (opts?.input !== undefined) installed = opts.input;
+        return { exitCode: 0, stdout: installed, stderr: "" };
+      });
+
+      expect(await CrontabManager.listInstalled(workspace)).toEqual(["0 * * * *"]);
+      expect(await cleanup(workspace)).toBe(true);
+      expect(installed).toBe(`${unrelated}\n`);
+    },
+  );
+
+  it("fails closed when a schedule contains % before reading or writing crontab", async () => {
+    expect(await CrontabManager.sync("/ws", ["0 * * * *%id"])).toBe(false);
+    expect(mockRunCrontab).not.toHaveBeenCalled();
+  });
+
   it("executes a discovered launcher with a restricted cron PATH and literal shell characters", async () => {
     const fs = await vi.importActual<typeof import("fs")>("fs");
     const directory = fs.mkdtempSync(resolve("node_modules", "cron-launcher-"));
@@ -381,6 +450,67 @@ describe("CrontabManager.migrate", () => {
 
     const warnings = await CrontabManager.migrate("/old", "/new", []);
     expect(warnings).toEqual([]);
+  });
+
+  it.each([
+    { latestSchedules: ["15 * * * *"], enabled: true },
+    { latestSchedules: [], enabled: false },
+  ])("retains a newer schedule update when migration waits for the cron lock (%j)", async ({ latestSchedules, enabled }) => {
+    vi.useFakeTimers();
+    let markReading!: () => void;
+    let finishRead!: () => void;
+    const reading = new Promise<void>((resolve) => { markReading = resolve; });
+    const readGate = new Promise<void>((resolve) => { finishRead = resolve; });
+    let locked = false;
+    let firstRead = true;
+    vi.stubEnv("PATH", "/usr/bin");
+    const unrelated = "30 3 * * * /usr/bin/true";
+    const oldJob = `0 * * * * ws-ckpt ${legacyArgs.replace("'/ws'", "'/old'")}`;
+    let table = `${unrelated}\n${oldJob}\n`;
+
+    mockMkdirSync.mockImplementation(() => {
+      if (locked) throw Object.assign(new Error("lock already held"), { code: "EEXIST" });
+      locked = true;
+    });
+    mockRmdirSync.mockImplementation(() => { locked = false; });
+    mockRunCrontab.mockImplementation(async (args: string[], opts?: { input?: string }) => {
+      if (args[0] === "-l") {
+        if (firstRead) {
+          firstRead = false;
+          markReading();
+          await readGate;
+        }
+        return { exitCode: 0, stdout: table, stderr: "" };
+      }
+      table = opts?.input ?? "";
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    try {
+      const currentSync = CrontabManager.syncWithRetry("/other", []);
+      await reading;
+      const migration = CrontabManager.migrate("/old", "/new", ["0 * * * *"]);
+      finishRead();
+      expect(await currentSync).toBe(true);
+
+      const update = CrontabManager.syncWithRetry("/new", latestSchedules);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(await migration).toEqual([]);
+      expect(await update).toBe(true);
+      expect(table).toContain(unrelated);
+      expect(table).not.toContain("0 * * * *");
+      if (enabled) {
+        expect(table).toContain("15 * * * *");
+        expect(table).toContain("'/new'");
+      } else {
+        expect(table).toBe(`${unrelated}\n`);
+      }
+    } finally {
+      vi.useRealTimers();
+      mockMkdirSync.mockReset();
+      mockRmdirSync.mockReset();
+      mockRunCrontab.mockReset();
+    }
   });
 });
 
@@ -506,5 +636,10 @@ describe("withLock recovery", () => {
       "spawn failed",
     );
     expect(mockRmdirSync).toHaveBeenCalledTimes(1);
+
+    // A thrown operation must not prevent later calls from taking the lock.
+    mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
+    await expect(CrontabManager.syncWithRetry("/ws", [])).resolves.toBe(true);
+    expect(mockRmdirSync).toHaveBeenCalledTimes(2);
   });
 });

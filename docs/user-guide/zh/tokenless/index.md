@@ -149,9 +149,11 @@ curl -fsSL https://raw.githubusercontent.com/agentic-os-org/ANOLISA/main/src/tok
 
 Skill 文件位于仓库的 `src/os-skills/ai/install-tokenless/SKILL.md`。加载此文件的 Agent 可自动完成安装和配置。
 
-它已声明在 `os-skills` 组件清单（`src/os-skills/component.toml`）中，因此下一个 `os-skills` 版本会把它安装到 `/usr/share/anolisa/skills/install-tokenless/`，`anolisa adapter enable os-skills openclaw`（或 `hermes` adapter）会把它部署到对应框架的 Skill 目录。**当前已发布**的 `os-skills` 产物对应的分发契约里还没有它，这是刻意的：该契约被 `index.toml` 固定到某一个带 sha256 的不可变产物，若声明了产物中并不存在的 Skill，启用时复制 source 就会失败。它会随下一次版本号提升一起加入。在此之前，请直接从仓库路径加载该 Skill。
+已发布的 `os-skills` 0.8.1 产物包含此 Skill。在 Linux 上安装 anolisa CLI 后，执行 `anolisa install os-skills --backend raw` 安装受管 Skill 包。如果直接通过 RPM 安装了 `os-skills` 且尚未执行 adopt，请先执行 `sudo anolisa --install-mode system adopt os-skills`，将该安装记录纳入 ANOLISA 管理。
 
-使用时，将 Skill 文件路径指向 Agent 框架，或将其内容直接传给 Agent。Skill 包含完整的安装、验证和框架集成指引。
+安装由 ANOLISA 管理的 `os-skills` 0.8.1 或更高版本后，以目标框架用户身份执行 `anolisa adapter enable os-skills openclaw` 或 `anolisa adapter enable os-skills hermes`，即可将该 Skill 部署到对应框架的 Skill 目录。
+
+你也可以让 Agent 框架直接加载仓库中的 Skill 文件，或将其内容直接传给 Agent。Skill 包含完整的安装、验证和框架集成指引。
 
 安装 Tokenless 后，还需要为对应的 Agent 框架启用 Adapter。Skill 会自动引导此步骤，并按它实际采用的安装方式执行，因此对照[按安装方式启用 Adapter](#按安装方式启用-adapter)中对应的一行即可。
 
@@ -469,7 +471,7 @@ Adapter 不会压缩每一次工具结果。以响应压缩为例，只有以下
 - Codex 和 Qwen Code 在当前 PostToolUse 契约下无法替换模型可见的原始输出，因此不运行响应压缩和 TOON：Codex 保留原文，只对被归类的环境失败附加上下文；Qwen Code 原样透传。各集成的实际能力详见下方适配器表格。
 - OpenClaw Plugin 读取同一份 `tool_categories.json` 分类，把工具映射为内容来源（文件内容、命令输出或 API 响应），该文件缺失或无效时回退到内置列表，再由 Core 套用对应阈值；它原有的 `skip_tools`、`shell_tools` 覆盖项已删除，不再控制 Adapter。当前选项见[配置与数据隐私](configuration-and-privacy.md)。
 - TOON 编码是独立的触发判断：只对至少 500 字符的负载、且宿主槽位接受文本时运行，并且只有编码结果比当前内容更小时才会采用。
-- Git Diff 压缩默认开启：可在 Agent 进程环境设置 `TOKENLESS_DIFF_COMPRESSION_ENABLED=0`（或 SDK `diff_compression_enabled=False`）关闭。槽位接受文本时，Core 对完整 Git Diff（`git diff`、`git show`、`git log -p`、标准内联 `git format-patch`）及裸 unified `diff -u`/`diff -ru` 先在 Stage 1 按生成工具无损剥离无歧义外围 ANSI SGR 颜色帧并保留代码正文内的字面转义字节（无需 Stash，至少净省 1 个估算 Token；外围帧清理后仍残留 SGR 的带色 Git Diff——如 `+` sign-split、自定义 `color.diff.*` 或尾随空格高亮——在 Stage 1 原样透传）；在 Stash 与恢复能力可用时，Stage 2 清理外围帧、`commit`/`tag` 彩色 `--stat` 与全 hunk 一致的 Git `+` sign-split 并裁剪未变更上下文（清理后仍含残余 SGR 的带色 Git Diff 亦原样透传），保留每条变更行、提交头、合并段与子模块，将完整原始输出写入 Stash 并附取回提示，计入包装文本后净节省不足 16 个估算 Token 的 Stage 2 候选会被拒绝。
+- Git Diff 压缩默认开启：可在 Agent 进程环境设置 `TOKENLESS_DIFF_COMPRESSION_ENABLED=0`（或 SDK `diff_compression_enabled=False`）关闭。槽位接受文本时，Core 对完整 Git Diff（`git diff`、`git show`、`git log -p`、标准内联 `git format-patch`）及裸 unified `diff -u`/`diff -ru` 先在 Stage 1 按生成工具无损剥离无歧义外围 ANSI SGR 颜色帧并保留代码正文内的字面转义字节（无需 Stash，至少净省 1 个估算 Token；外围帧清理后仍残留 SGR 的带色 Git Diff——如 `+` sign-split、自定义 `color.diff.*` 或尾随空格高亮——在 Stage 1 原样透传）；在 Stash 与恢复能力可用时，Stage 2 清理外围帧、`commit`/`tag` 彩色 `--stat` 与全 hunk 一致的 Git `+` sign-split 并裁剪未变更上下文（清理后仍含残余 SGR 的带色 Git Diff 亦原样透传），保留每条变更行、提交头、合并段与子模块，将完整原始输出写入 Stash 并附取回提示，计入包装文本后净节省不足 16 个估算 Token 的 Stage 2 候选会被拒绝。若仅最后一个 hunk 内容行缺少末尾换行（例如宿主裁剪了 `Bash` stdout 尾随换行），Stage 1 原样透传，可恢复的 Stage 2 仍会压缩，连续保留最后一条改动行至 EOF 的尾部并省略 `[End diff]`（带色 EOF 行仍要求闭合 SGR 重置与非空改动正文）。
 - Python SDK 与 AgentScope 层不通过 Python 配置设置上述阈值：压缩阈值、内容检测和 TOON 选择都是 Core 行为；直接调用 `TokenlessRuntime.compress_response` 时仍可按次覆盖截断参数。详见 [Python SDK](../../../developer-guide/zh/sdk/tokenless/index.md) 与 [AgentScope 集成](../../../developer-guide/zh/sdk/tokenless/agentscope.md)文档。
 
 ### 控制搜索路径共享
