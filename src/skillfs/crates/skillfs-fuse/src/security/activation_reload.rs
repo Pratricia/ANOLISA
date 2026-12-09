@@ -439,7 +439,7 @@ impl ActivationFreshness {
 
     /// Snapshot freshness over an arbitrary contract file and its owning
     /// directory (the central store generation, for central mode).
-    pub fn snapshot_of(dir: &Path, contract_path: &Path) -> Self {
+    pub fn snapshot_of(skill_dir: &Path, contract_path: &Path) -> Self {
         let json_mtime = std::fs::metadata(contract_path)
             .ok()
             .and_then(|m| m.modified().ok());
