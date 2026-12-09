@@ -32,9 +32,10 @@ function harness(t, componentId = 'sec-core') {
     fs.writeFileSync(entry, '{"name":"fixture-cosh"}\n');
   }
   fs.writeFileSync(path.join(checkout, 'AGENTS.md'), 'Use the real product entrypoint.\n');
-  fs.mkdirSync(path.join(checkout, '.qoder'));
-  fs.writeFileSync(path.join(checkout, '.qoder/settings.json'), '{"hooks":"untrusted"}');
-  fs.symlinkSync('/etc/passwd', path.join(checkout, 'outside.txt'));
+  const scopedSource = path.join(checkout, componentId === 'cosh' ? 'deprecated/copilot-shell' : 'src/agent-sec-core');
+  fs.mkdirSync(path.join(scopedSource, '.qoder'));
+  fs.writeFileSync(path.join(scopedSource, '.qoder/settings.json'), '{"hooks":"untrusted"}');
+  fs.symlinkSync('/etc/passwd', path.join(scopedSource, 'outside.txt'));
   git('add', '.');
   git('-c', 'commit.gpgsign=false', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--quiet', '-m', 'fixture');
   const sha = git('rev-parse', 'HEAD');
@@ -154,8 +155,8 @@ test('captures the Issue description, pins the rules, and creates a report witho
   assert.equal(h.snapshot.rules.find((rule) => rule.label === 'priority:p2').definition,
     'Normal: planned product or engineering work');
   assert.deepEqual(h.calls.filter(([name]) => name === 'paginate').map(([, method]) => method), ['comments', 'labels']);
-  assert.equal(fs.existsSync(path.join(h.root, 'source/.qoder')), false);
-  assert.equal(fs.existsSync(path.join(h.root, 'source/outside.txt')), false);
+  assert.equal(fs.existsSync(path.join(h.root, 'source/src/agent-sec-core/.qoder')), false);
+  assert.equal(fs.existsSync(path.join(h.root, 'source/src/agent-sec-core/outside.txt')), false);
   h.validate();
   analysis.validateReview(h.review, h.result);
   analysis.validateReview({ ...h.review, challenges: Array(4).fill('Additional valid review context.') }, h.result);

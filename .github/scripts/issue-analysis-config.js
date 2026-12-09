@@ -5,6 +5,11 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const COMPONENTS = require('../components.json');
 const PROFILES = require('../issue-analysis/components.json');
+const SHARED_SOURCE_PATHS = [
+  'AGENTS.md', 'Makefile', 'README.md', 'README_zh.md', 'providers/AGENTS.md',
+  '.github/actions/', '.github/components.json', '.github/scripts/', '.github/workflows/',
+  'distribution/', 'docs/', 'scripts/', 'specs/', 'tests/',
+];
 const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex');
 function check(condition, message) { if (!condition) throw new Error(message); }
 
@@ -21,7 +26,11 @@ function componentScope(component) {
   const profile = PROFILES[component.id];
   check(profile, 'Missing component analysis policy');
   const policy = fs.readFileSync(path.join(__dirname, '../issue-analysis/policy.md'), 'utf8');
-  return { ...profile, policy_sha256: sha256(policy + JSON.stringify(profile)) };
+  const scope = {
+    ...profile,
+    source_paths: [...component.path_prefixes, ...SHARED_SOURCE_PATHS, ...(profile.source_paths ?? [])],
+  };
+  return { ...scope, policy_sha256: sha256(policy + JSON.stringify(scope)) };
 }
 
 

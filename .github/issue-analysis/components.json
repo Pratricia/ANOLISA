@@ -26,6 +26,7 @@
       "src/agent-sec-core/v2/apps/asc-daemon/Cargo.toml",
       "src/agent-sec-core/v2/apps/asc-cli/Cargo.toml"
     ],
+    "source_paths": ["providers/agent-sec-core/", "src/aw/"],
     "notes": "Trace V2 entrypoints and shared dependencies. Source-confirmed legacy V1-only active reports use v1_only, not_applicable, no claims, and P3 backlog classification. Establish the version boundary with source evidence; do not verify the V1 defect. Unknown version scope remains unresolved."
   },
   "skill": {
@@ -47,6 +48,7 @@
     "entrypoints": [
       "src/tokenless/crates/tokenless-cli/Cargo.toml"
     ],
+    "source_paths": ["providers/tokenless/", "src/aw/"],
     "notes": "Identify the CLI or adapter entrypoint, compression mode and platform. Trace runtime and protocol contracts; distinguish savings metrics from supported correctness effects."
   },
   "ckpt": {
@@ -84,6 +86,7 @@
     "entrypoints": [
       "src/aw/crates/aw-cli/Cargo.toml"
     ],
+    "source_paths": ["providers/", "src/agent-sec-core/", "src/tokenless/"],
     "notes": "Trace the selected CLI mode into its owning framework crate. Distinguish software installation, Hook connection and provider contracts. Read scoped AW instructions."
   },
   "benchmark": {

@@ -10,6 +10,7 @@ const MODEL_ALIAS = 'auto';
 const { componentForIssue, componentScope, enabledComponents, selectIssue } = require('./issue-analysis-config');
 const PRIORITIES = ['priority:p0', 'priority:p1', 'priority:p2', 'priority:p3'];
 const PUBLICATION_BUDGET = 1600;
+const SOURCE_SNAPSHOT_BUDGET_MIB = 256;
 const VERIFICATION_NOTICE = 'Source analysis only; no dynamic reproduction or functional tests were executed for this Issue.';
 const sha256 = (value) => crypto.createHash('sha256').update(value).digest('hex');
 const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -175,6 +176,7 @@ async function prepare({ github, context, core, env }) {
 
 function stageSource(checkout, root) {
   const snapshot = readJson(path.join(root, 'input/snapshot.json'));
+  const sourcePaths = snapshot.scope.source_paths ?? componentScope(snapshot.component).source_paths;
   const actualSha = execFileSync('git', ['-C', checkout, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
   check(actualSha === snapshot.target.source_commit_sha, 'Checkout does not match the frozen SHA');
   check(execFileSync('git', ['-C', checkout, 'status', '--porcelain'], { encoding: 'utf8' }).trim() === '',
@@ -184,6 +186,7 @@ function stageSource(checkout, root) {
   const manifest = { source_commit_sha: actualSha, files: Object.create(null), omitted: [] };
   let bytes = 0;
   for (const name of files) {
+    if (!sourcePaths.some((entry) => entry.endsWith('/') ? name.startsWith(entry) : name === entry)) continue;
     const source = path.resolve(checkout, name);
     check(source.startsWith(`${path.resolve(checkout)}${path.sep}`), 'Source path escaped checkout');
     const stat = fs.lstatSync(source);
@@ -198,7 +201,8 @@ function stageSource(checkout, root) {
       continue;
     }
     bytes += content.length;
-    check(bytes <= 128 * 1024 * 1024, 'Source snapshot exceeds the 128 MiB budget');
+    check(bytes <= SOURCE_SNAPSHOT_BUDGET_MIB * 1024 * 1024,
+      `Source snapshot exceeds the ${SOURCE_SNAPSHOT_BUDGET_MIB} MiB budget`);
     const destination = path.join(root, 'source', name);
     fs.mkdirSync(path.dirname(destination), { recursive: true });
     fs.writeFileSync(destination, content);

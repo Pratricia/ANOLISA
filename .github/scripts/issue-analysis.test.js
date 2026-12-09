@@ -18,8 +18,13 @@ test('every public component has real source entrypoints and a scoped policy', (
     const scope = analysis.componentScope(component);
     assert.ok(scope.architecture && scope.notes && scope.entrypoints.length);
     assert.match(scope.policy_sha256, /^[a-f0-9]{64}$/);
+    for (const source of profiles[component.id].source_paths ?? []) {
+      assert.ok(scope.source_paths.includes(source));
+      assert.ok(fs.statSync(path.join(root, source)).isDirectory(), source);
+    }
     for (const entry of scope.entrypoints) {
       assert.ok(component.path_prefixes.some((prefix) => entry.startsWith(prefix)));
+      assert.ok(scope.source_paths.some((prefix) => entry.startsWith(prefix)));
       assert.ok(fs.statSync(path.join(root, entry)).isFile(), entry);
     }
   }
@@ -36,7 +41,7 @@ test('selects exactly one public component label and rejects ambiguous scopes', 
   assert.equal(analysis.componentForIssue({ labels: ['component:osbase'] }).reason, 'unsupported_component');
 });
 
-test('stages a non-Rust component without requiring SecCore or Cargo entrypoints', (t) => {
+test('stages a non-Rust component when unrelated tracked source exceeds the old budget', (t) => {
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'issue-analysis-'));
   t.after(() => fs.rmSync(temporary, { recursive: true, force: true }));
   const checkout = path.join(temporary, 'checkout');
@@ -44,6 +49,14 @@ test('stages a non-Rust component without requiring SecCore or Cargo entrypoints
   const entry = profiles.cosh.entrypoints[0];
   fs.mkdirSync(path.dirname(path.join(checkout, entry)), { recursive: true });
   fs.writeFileSync(path.join(checkout, entry), '{"name":"fixture"}\n');
+  fs.writeFileSync(path.join(checkout, 'AGENTS.md'), 'Repository instructions\n');
+  const unrelated = path.join(checkout, 'deprecated/copilot-shell-extra');
+  fs.mkdirSync(unrelated);
+  const largeFile = path.join(unrelated, '00.txt');
+  fs.writeFileSync(largeFile, Buffer.alloc(1024 * 1024, 'a'));
+  for (let index = 1; index < 129; index++) {
+    fs.linkSync(largeFile, path.join(unrelated, `${index}.txt`));
+  }
   const git = (...args) => execFileSync('git', ['-C', checkout, ...args], { encoding: 'utf8', stdio: 'pipe' }).trim();
   git('init', '--quiet');
   git('add', '.');
@@ -51,13 +64,19 @@ test('stages a non-Rust component without requiring SecCore or Cargo entrypoints
     '-c', 'user.email=kongche.jbw@alibaba-inc.com', 'commit', '--quiet', '-m', 'fixture');
   fs.mkdirSync(path.join(root, 'input'), { recursive: true });
   fs.writeFileSync(path.join(root, 'input/snapshot.json'), JSON.stringify({
-    target: { source_commit_sha: git('rev-parse', 'HEAD') }, scope: profiles.cosh,
+    target: { source_commit_sha: git('rev-parse', 'HEAD') },
+    scope: analysis.componentScope(metadata.components.find((item) => item.id === 'cosh')),
   }));
   analysis.stageSource(checkout, root);
   assert.equal(fs.readFileSync(path.join(root, 'source', entry), 'utf8'), '{"name":"fixture"}\n');
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'input/source-manifest.json'), 'utf8'));
+  assert.deepEqual(Object.keys(manifest.files), ['AGENTS.md', entry]);
+  assert.equal(fs.existsSync(path.join(root, 'source/deprecated/copilot-shell-extra')), false);
   fs.rmSync(path.join(root, 'source'), { recursive: true });
   fs.writeFileSync(path.join(root, 'input/snapshot.json'), JSON.stringify({
-    target: { source_commit_sha: git('rev-parse', 'HEAD') }, scope: profiles['sec-core'],
+    target: { source_commit_sha: git('rev-parse', 'HEAD') },
+    component: metadata.components.find((item) => item.id === 'sec-core'),
+    scope: { entrypoints: profiles['sec-core'].entrypoints },
   }));
   assert.throws(() => analysis.stageSource(checkout, root), /Missing component entrypoint/);
 });
