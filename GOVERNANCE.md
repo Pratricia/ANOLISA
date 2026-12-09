@@ -41,6 +41,7 @@ ANOLISA combines public human governance with Agent-assisted automation so maint
 
 - **Initial response**: Maintainers aim to provide an initial response (assisted by automated triage where applicable) to new issues and ready-for-review PRs within **5 business days**.
 - **Inactive claims**: If a claimed issue has no visible progress (no issue update and no ready-for-review PR) for **7 days**, a maintainer or coordination assistant may post a polite check-in; after **14 days** without progress (or **7 days** after a check-in), a maintainer may release the claim via `/unclaim` so others can pick it up.
+- **Unaddressed review feedback**: When a ready-for-review PR has findings the author has not addressed, maintainers or coordination assistants may post one status check after **7 calendar days**, and may take over the remaining findings on the author's branch after **14 calendar days**. Any author activity restarts the window and ends the takeover, and closing the PR remains the author's choice. Rules are in [`specs/issue-claim-and-pr-lifecycle.md`](specs/issue-claim-and-pr-lifecycle.md#6-unaddressed-review-feedback-on-a-ready-pr).
 
 ## 4. Decision-Making Process
 

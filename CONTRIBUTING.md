@@ -315,8 +315,28 @@ for formal review and merge gates:
   ready-for-review PRs are closed with a courtesy note linking the resolution;
   unconverted Draft PRs do not block issue closure.
 
-The full normative lifecycle matrix and automation rules are defined in
-[`specs/issue-claim-and-pr-lifecycle.md`](specs/issue-claim-and-pr-lifecycle.md).
+### Unaddressed review feedback
+
+A PR is not treated as abandoned when its findings go unanswered. The process
+runs in three layers:
+
+- **Reminder**: after 7 calendar days, maintainers or coordination agents may
+  post one status check that lists the outstanding findings and states that
+  the remaining work will be taken over on the 14th calendar day without
+  further activity.
+- **Takeover**: after 14 calendar days, maintainers may add a fix commit to
+  your branch. They do not rewrite, squash, or force-push your commits, do not
+  change the approach, and keep CI green afterwards.
+- **Your call**: any activity — a comment saying the work is still planned, a
+  new commit, or converting the PR back to Draft — restarts the window and
+  ends the takeover; fix commits already pushed stay on the branch. Closing the
+  PR yourself is always acceptable and never needs to be explained. If the
+  branch does not allow maintainer edits, enable **Allow edits from
+  maintainers** first.
+
+The full rules — including the silence baseline, takeover limits, the
+lifecycle matrix, and the automation rules — are in
+[`specs/issue-claim-and-pr-lifecycle.md`](specs/issue-claim-and-pr-lifecycle.md#6-unaddressed-review-feedback-on-a-ready-pr).
 
 ### Maintainer assistance
 
@@ -366,6 +386,11 @@ git -c rebase.updateRefs=false rebase --onto <new-head> <old-head>
 Maintainers describe what they changed in the PR. If CI still fails after the
 retry, a conflict involves an implementation choice, or the PR branch cannot be
 updated, the author handles it.
+
+When the author stops responding, a different allowance applies: maintainers
+may push fix commits that address the outstanding findings. See
+[Unaddressed review feedback](#unaddressed-review-feedback) for the window, the
+limits, and how the author can opt out.
 
 ## Documentation synchronization
 

@@ -169,7 +169,68 @@ code changes (`not_planned` / `status:declined` / `status:duplicate`):
 
 ---
 
-## 6. Standalone PRs (No Linked Issue)
+## 6. Unaddressed Review Feedback on a Ready PR
+
+A ready-for-review PR (`isDraft=false`) whose review findings remain
+unaddressed is **not** abandoned. This section defines the silence baseline,
+the check-in cadence, and the takeover procedure.
+
+- **Silence baseline**: the later of the `submittedAt` of the review that
+  requested changes or described concrete, actionable work for the current
+  revision, and the author's last commit on the pull request branch. The pull
+  request `updatedAt` is **not** a baseline: labels, bots, and maintainer
+  comments change it.
+- **Activity that restarts the window**: any pull request comment or review
+  reply, including one that only states the work is still planned; any new
+  commit; and converting the PR back to Draft. A Draft PR carries no delivery
+  commitment (§2), so Draft suspends the window and converting back to Ready
+  restarts it.
+- **7 calendar days (status check)**: a maintainer or coordination agent may
+  post one status check that lists the outstanding findings, asks whether the
+  author still plans to continue, and states that the remaining work will be
+  taken over on the 14th calendar day without further activity.
+- **14 calendar days (takeover)**: from the same baseline, a maintainer or
+  coordination agent may take over the remaining work under the procedure
+  below. Both windows count calendar days, weekends included, and are
+  **minimums** rather than deadlines: waiting longer is permitted.
+- **End of takeover**: any author activity ends the takeover. Maintainers stop
+  pushing to the branch; commits already pushed stay on it, and the author
+  resumes from them or closes the PR. An unmerged replacement is disposed of,
+  and a merged replacement continues only as a follow-up increment.
+
+A PR with no outstanding findings is out of scope and is approved and merged
+rather than waited on.
+
+Takeover depends on whether the approach is acceptable and whether the branch
+accepts maintainer writes:
+
+1. **Approach acceptable and the branch accepts maintainer writes** (a
+   same-repository branch, or a fork with **Allow edits from maintainers**):
+   the remaining findings are fixed on the author's branch.
+   - Start from the reviewed head and add the review fixes as a separate
+     commit. Existing commits MUST NOT be rewritten, squashed, or force-pushed,
+     and the implementation approach MUST NOT change.
+   - Push normally. Record the old head before pushing and the new head after.
+   - CI remains the maintainer's responsibility once maintainer commits are
+     pushed.
+   - If the push is rejected because the author pushed new commits, re-add the
+     fix commit on top of the new head and push again. Do not force-push over
+     the author's commits, or return the branch to the author.
+2. **Approach acceptable and the branch rejects writes**: the author is asked
+   to enable **Allow edits from maintainers**, and the PR keeps waiting.
+   Missing write access MUST NOT lead to closure or to a replacement
+   implementation.
+3. **Approach rejected**: the PR is superseded under §5. The issue is
+   implemented separately, and once the replacement merges or the issue closes
+   as not planned, the original PR is closed with thanks and a link to the
+   replacement.
+4. **CI or conflicts only**: the mechanical actions in
+   [maintainer assistance](../CONTRIBUTING.md#maintainer-assistance) apply
+   without the takeover window. Behavior fixes follow items 1-3.
+
+---
+
+## 7. Standalone PRs (No Linked Issue)
 
 When a PR does not link a tracking issue (for example, a proactive fix,
 refactor, or `no-issue` documentation update):
@@ -186,7 +247,7 @@ refactor, or `no-issue` documentation update):
 
 ---
 
-## 7. Mandatory Rules for AI Agents and Automation
+## 8. Mandatory Rules for AI Agents and Automation
 
 AI agents operating on ANOLISA issues or PRs MUST enforce the rules above
 consistently:
@@ -214,3 +275,10 @@ consistently:
      **non-draft** PRs (`isDraft=false`).
    - Do NOT block issue closure or delivery verification solely because an
      unconverted `Draft PR` (`isDraft=true`) remains open.
+4. **When review findings are unaddressed**:
+   - Do NOT treat silence as abandonment, and do NOT start a replacement
+     implementation before §6 permits it.
+   - Push fix commits to another contributor's branch only within §6, and only
+     when the branch accepts maintainer writes.
+   - Never rewrite, squash, or force-push the author's commits, and never
+     evaluate the person in public comments.
