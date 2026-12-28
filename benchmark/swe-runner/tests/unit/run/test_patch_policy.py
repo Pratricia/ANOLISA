@@ -130,3 +130,49 @@ def test_clean_model_patch_diff_drops_new_root_helper_scripts_only() -> None:
     assert cleaned is not None
     assert "diff --git a/test_fix.py b/test_fix.py" not in cleaned
     assert "diff --git a/pkg/test_fix.py b/pkg/test_fix.py" in cleaned
+
+
+def test_clean_model_patch_diff_strips_quoted_root_helper_headers() -> None:
+    quoted_plain = (
+        'diff --git "a/test_fix.py" "b/test_fix.py"\n'
+        "new file mode 100644\n"
+        "index 0000000..1111111\n"
+        "--- /dev/null\n"
+        '+++ "b/test_fix.py"\n'
+        "@@ -0,0 +1 @@\n"
+        "+print('temporary')\n"
+    )
+    quoted_escaped = (
+        'diff --git "a/test_fix \\303\\251.py" "b/test_fix \\303\\251.py"\n'
+        "new file mode 100644\n"
+        "index 0000000..1111111\n"
+        "--- /dev/null\n"
+        '+++ "b/test_fix \\303\\251.py"\n'
+        "@@ -0,0 +1 @@\n"
+        "+print('temporary')\n"
+    )
+    quoted_rename = (
+        'diff --git "a/old.py" "b/test_fix.py"\n'
+        "similarity index 100%\n"
+        "rename from old.py\n"
+        'rename to "test_fix.py"\n'
+    )
+    quoted_nested = (
+        'diff --git "a/pkg/test_fix.py" "b/pkg/test_fix.py"\n'
+        "new file mode 100644\n"
+        "index 0000000..1111111\n"
+        "--- /dev/null\n"
+        '+++ "b/pkg/test_fix.py"\n'
+        "@@ -0,0 +1 @@\n"
+        "+print('project file')\n"
+    )
+
+    cleaned = clean_model_patch_diff(
+        quoted_plain + quoted_escaped + quoted_rename + quoted_nested
+    )
+
+    assert cleaned is not None
+    assert quoted_plain not in cleaned
+    assert quoted_escaped not in cleaned
+    assert quoted_rename not in cleaned
+    assert quoted_nested in cleaned

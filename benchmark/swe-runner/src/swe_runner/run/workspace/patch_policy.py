@@ -169,7 +169,6 @@ PATCH_DIFF_EXCLUDE_PATHSPECS: tuple[str, ...] = (
 
 _BINARY_MARKER_RE = re.compile(r"^Binary files .+ differ\s*$")
 _GIT_BINARY_PATCH_RE = re.compile(r"^GIT binary patch\s*$")
-_DIFF_HEADER_RE = re.compile(r"^diff --git a/(.*?) b/(.*?)\s*$")
 _HUNK_RE = re.compile(r"^@@ ")
 _NEW_FILE_RE = re.compile(r"^new file mode ")
 _DEV_NULL_OLD_RE = re.compile(r"^--- /dev/null(?:\t|\s*$)")
@@ -221,10 +220,109 @@ def _split_section_header_and_body(section: str) -> tuple[list[str], list[str]]:
 
 
 def _unquote_git_path(path: str) -> str:
-    """Remove optional surrounding double quotes from a git header path."""
-    if len(path) >= 2 and path[0] == '"' and path[-1] == '"':
-        return path[1:-1]
-    return path
+    """Decode a git C-style quoted header path, or return an unquoted path unchanged."""
+    if len(path) < 2 or path[0] != '"' or path[-1] != '"':
+        return path
+    inner = path[1:-1]
+    out = bytearray()
+    index = 0
+    simple_escapes = {
+        "a": 7,
+        "b": 8,
+        "t": 9,
+        "n": 10,
+        "v": 11,
+        "f": 12,
+        "r": 13,
+        '"': 34,
+        "\\": 92,
+    }
+    while index < len(inner):
+        char = inner[index]
+        if char != "\\":
+            out.extend(char.encode("utf-8"))
+            index += 1
+            continue
+        index += 1
+        if index >= len(inner):
+            out.append(92)
+            break
+        escaped = inner[index]
+        index += 1
+        if escaped in "01234567":
+            digits = escaped
+            while (
+                len(digits) < 3
+                and index < len(inner)
+                and inner[index] in "01234567"
+            ):
+                digits += inner[index]
+                index += 1
+            out.append(int(digits, 8) & 0xFF)
+        elif escaped in simple_escapes:
+            out.append(simple_escapes[escaped])
+        else:
+            out.extend(escaped.encode("utf-8"))
+    return bytes(out).decode("utf-8", "surrogateescape")
+
+
+def _diff_header_paths(header: str) -> list[str] | None:
+    """Parse the two (possibly quoted) paths from a ``diff --git`` header line."""
+    rest = header[len("diff --git ") :]
+    paths: list[str] = []
+    index = 0
+    while index < len(rest) and len(paths) < 2:
+        while index < len(rest) and rest[index] == " ":
+            index += 1
+        if index >= len(rest):
+            return None
+        if rest[index] == '"':
+            start = index
+            index += 1
+            escaped = False
+            while index < len(rest):
+                char = rest[index]
+                index += 1
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    break
+            else:
+                return None
+            token = rest[start:index]
+        elif not paths:
+            separators = [
+                pos
+                for pos in (rest.find(" b/", index), rest.find(' "b/', index))
+                if pos != -1
+            ]
+            if not separators:
+                return None
+            separator = min(separators)
+            token = rest[index:separator]
+            index = separator + 1
+        else:
+            token = rest[index:].rstrip()
+            index = len(rest)
+        paths.append(_unquote_git_path(token))
+    if len(paths) != 2 or rest[index:].strip():
+        return None
+    return paths
+
+
+def _diff_header_dest_path(header: str) -> str | None:
+    """Return the unquoted ``b/`` destination from a ``diff --git`` line."""
+    if not header.startswith("diff --git "):
+        return None
+    paths = _diff_header_paths(header)
+    if paths is None:
+        return None
+    source, dest = paths
+    if not source.startswith("a/") or not dest.startswith("b/"):
+        return None
+    return dest[2:]
 
 
 def _is_binary_section(header_lines: list[str], body_lines: list[str]) -> bool:
@@ -327,8 +425,10 @@ def _extract_new_or_relocated_dest_path(header_lines: list[str]) -> str | None:
         if _NEW_FILE_RE.match(line) or _DEV_NULL_OLD_RE.match(line):
             is_created = True
             continue
-        if line.startswith("+++ b/"):
-            plus_dest = _unquote_git_path(line[6:].split("\t", 1)[0])
+        if line.startswith("+++ "):
+            raw_dest = _unquote_git_path(line[4:].split("\t", 1)[0])
+            if raw_dest.startswith("b/"):
+                plus_dest = raw_dest[2:]
             continue
 
     if not is_created:
@@ -337,10 +437,7 @@ def _extract_new_or_relocated_dest_path(header_lines: list[str]) -> str | None:
         return relocated_dest
     if plus_dest is not None:
         return plus_dest
-    diff_header = _DIFF_HEADER_RE.match(header_lines[0])
-    if diff_header:
-        return _unquote_git_path(diff_header.group(2))
-    return None
+    return _diff_header_dest_path(header_lines[0])
 
 
 def _strip_new_root_helper_sections(diff_text: str) -> str:
